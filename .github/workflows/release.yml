@@ -1,0 +1,135 @@
+name: Immutable release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arbor-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.96.0
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libpcsclite-dev
+      - name: Select Rust and validate target and tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup override set "$RUST_TOOLCHAIN"
+          test "$(rustc -vV | awk '/^host:/{print $2}')" = "$TARGET"
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -re '.packages[] | select(.name == "arbor").version')
+          if [[ "$GITHUB_REF_TYPE" = tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            test "v$version" = "$GITHUB_REF_NAME"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build standalone OpenSSL and both executables
+        run: cargo build --locked --release --bins --features vendored
+      - name: Test release binaries
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo test --locked --release --all-targets --features vendored
+      - name: Smoke-test and stage assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for bin in arbor arbord; do
+            file="target/release/$bin"
+            test "$("$file" --version)" = "$bin $VERSION"
+            if [[ "$RUNNER_OS" = macOS ]]; then
+              otool -L "$file"
+              ! otool -L "$file" | grep -E '(/opt/homebrew/|/usr/local/)' || exit 1
+            else
+              ldd "$file"
+              ! ldd "$file" | grep -E '(not found|libssl\.|libcrypto\.)' || exit 1
+            fi
+            cp "$file" "dist/$bin-$TARGET"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+
+  publish:
+    name: Publish and verify the immutable GitHub release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'chang196700/arbor'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+      - name: Verify all assets before publishing the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          test "$(find . -type f | wc -l)" -eq 8
+          for platform in {x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}; do
+            for bin in arbor arbord; do test -s "$bin-$platform"; done
+          done
+          sha256sum arbor-* arbord-* > SHA256SUMS
+          gh release create "$TAG" --draft --verify-tag --title "Arbor $TAG" --generate-notes \
+            arbor-* arbord-* SHA256SUMS
+          id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          api="repos/$GH_REPO/releases/$id"
+          gh api "$api" > "$RUNNER_TEMP/draft.json"
+          jq -e --arg tag "$TAG" '.draft and .tag_name == $tag and (.assets | length == 9)' "$RUNNER_TEMP/draft.json"
+          for file in arbor-* arbord-* SHA256SUMS; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg file "$file" --arg digest "$digest" \
+              '[.assets[] | select(.name == $file and .state == "uploaded" and .digest == $digest)] | length == 1' \
+              "$RUNNER_TEMP/draft.json"
+          done
+          gh api --method PATCH "$api" -F draft=false -f make_latest=true --silent
+          for retry in {1..15}; do
+            if gh api "$api" | jq -e '.immutable == true and .draft == false and .prerelease == false' \
+              && gh release verify "$TAG"; then exit 0; fi
+            sleep 8
+          done
+          echo "::error::Release published but immutability or its signed attestation was not confirmed"
+          exit 1

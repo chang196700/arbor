@@ -1,0 +1,35 @@
+[Unit]
+Description=Arbor OpenPGP signer and local administration
+After=local-fs.target
+
+[Service]
+Type=exec
+User=arbor-signer
+Group=arbor
+StateDirectory=arbor
+StateDirectoryMode=0700
+RuntimeDirectory=arbor
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/usr/local/bin/arbord --home /var/lib/arbor run --socket /run/arbor/device.sock
+ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do /usr/local/bin/arbord --home /var/lib/arbor info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+Restart=on-failure
+RestartSec=3s
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

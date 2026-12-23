@@ -1,0 +1,64 @@
+# Arbor 验收记录
+
+[使用说明](../README.md) · [部署与恢复](operations.md)
+
+本次在 macOS arm64 上使用临时目录、合成密钥和上游公开测试材料。Release 模式下 29 项测试全部通过，其中 5 项需要显式启用。自动化 TLS 测试只连接本机临时服务。未读取个人密钥库，未向真实外部目录发送证书。以下结果针对已测构建，不能推断其他版本、卡片或整套生产环境也能工作。
+
+## 手工复现
+
+基础测试不需要真实卡、外部网络服务、GnuPG 或 `sq`。第一次构建仍需要下载 Rust 依赖。开启 `vendored` 时需要用于构建 OpenSSL 的工具链。
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo check --locked --no-default-features --all-targets
+cargo check --locked --all-features --all-targets
+cargo test --release --locked --all-targets
+```
+
+完整验收还需要将指定的 `gpg`、`gpg-agent` 和 `sq` 放在 `PATH` 中。把 `ARBOR_IETF_SAMPLES` 指向 `sequoia-openpgp-2.6.0` 源码树中的 `tests/data/pqc/ietf`。Cargo 的常规 crates.io 缓存可按以下方式定位。仅使用该上游公开测试集，切勿把个人私钥放入样本目录。
+
+```sh
+export ARBOR_IETF_SAMPLES="$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -type d -path '*/sequoia-openpgp-2.6.0/tests/data/pqc/ietf' -print -quit)"
+cargo test --release --locked --all-targets -- --include-ignored --nocapture
+```
+
+本次工作区在 `target/interop/prefix/bin` 和 `target/tools/bin` 中保留了隔离构建的 `gpg` 和 `sq`。可在仓库根目录用 `export PATH="$PWD/target/interop/prefix/bin:$PWD/target/tools/bin:$PATH"` 选择这两个样本。它们不随源码分发，执行 `cargo clean` 会清除。安装不同工具版本后，可单独运行 `cargo test --release --locked --test interop -- --ignored --nocapture`。`capability_matrix` 记录每个工具的回读结果，并检查 Arbor 对成功及失败的报告是否一致。测试通过不代表所有工具支持表中所有格式。
+
+## 已测范围
+
+| 测试文件 | 通过的行为 |
+| --- | --- |
+| [crypto.rs](../tests/crypto.rs) | v4、v6 的 25519 与 P-256，独立 S、A、E，正反向签名验证，E 挑战，跨请求拒绝，撤销与保护格式。 |
+| [algorithms.rs](../tests/algorithms.rs) | 已有 RSA 3072/4096 子密钥的续期和撤销，拒绝初次绑定 RSA。覆盖七个后量子编号 30–36、五种 v6 后量子主密钥和签名子密钥，v4 仅允许编号 35。 |
+| [cli.rs](../tests/cli.rs) | 本机独立签发进程、TLS 网关和设备 CLI。执行分离、导入、限时解锁、邀请注册、签发、定时续期、撤销和公钥比对。 |
+| [更新测试](../src/update/tests.rs) | 拒绝可变版本、预发布、降级、错误来源及不匹配的资产，验证文件大小、摘要、版本探测、权限和原子替换。 |
+| [lifecycle.rs](../tests/lifecycle.rs) | 两种注册方式、重复或错设备的邀请、设备权限、两种换钥策略、主密钥隔离、密码错误、两把托管 E 的独立授权、历史挑战解密、换口令、撤回授权和锁定后的撤销补签。 |
+| [protocol.rs](../tests/protocol.rs) | 请求篡改、重放、错误服务、旧证明、缺失旧钥证明、并发换钥、迟到的续期、确认前断线和策略收紧、撤销新钥后重试。 |
+| [migration.rs](../tests/migration.rs) | 从多子钥备份分离主私钥和指定子私钥，拒绝明文、错钥与截断密文，错误回读保留已激活的版本。以软件解密器模拟 v4 卡内 E 的设备协议，拒绝 v6 卡接入。 |
+| [publication.rs](../tests/publication.rs)、[hkps.rs](../tests/hkps.rs)、[WKD 回读测试](../src/publication/worker.rs) | 本地 HKPS 发包和按指纹回读、拒绝 307/308 转发，WKD 标准样例路径与 HTTPS 回读，逐地址 UID 筛选、下架、冲突保护、符号链接拒绝、旧版本回执拒绝。 |
+| [recovery.rs](../tests/recovery.rs) | 从早于撤销与设备停用的离线快照还原。阻断旧邀请、授权、发布回执和未复核密文，用独立公开记录重新合并撤销并复核权限。 |
+| [interop.rs](../tests/interop.rs) | 从 GnuPG 新建的临时 v4 主密钥导入并试签。GnuPG 和 `sq` 的四种同步组合、签发和撤销回读、单目标失败恢复，以及显式导入选定 v4 签名子私钥后用两种工具分别签名，由 Sequoia 验证。 |
+
+[Sequoia 随附的 IETF 测试材料](https://docs.rs/crate/sequoia-openpgp/2.6.0/source/tests/data/pqc/ietf/)用于比对公私证书指纹、试签和混合 E 端到端挑战。生成式测试独立覆盖签发与撤销。尚未对 [RFC 9980 附录 A](https://www.rfc-editor.org/rfc/rfc9980.html#appendix-A) 每一条中间值做逐字节比对。在 SLH-DSA-SHAKE-256s 主密钥与同算法 S、A 的样本中，每把子密钥完成首次绑定、两次续期和撤销，最后的公开副本为 478491 字节。体积取决于历史签名数量。当前单张证书上限为 4 MiB。
+
+## 外部互操作
+
+当前主构建使用 Rust 1.96、Sequoia OpenPGP 2.6.0 和 OpenSSL 4.1.0。外部 `sq` 1.5.1 使用 Sequoia OpenPGP 2.5.0 与 OpenSSL 4.1.0。GnuPG 2.5.25 样本使用 libgcrypt 1.12.5，来自[发布方源码](https://lists.gnupg.org/pipermail/gnupg-announce/2026q4/000518.html)，已用[发布签名密钥](https://gnupg.org/signature_key.html)核对下载包。该隔离构建只用于本地密钥库测试，未启用智能卡服务。另用系统 GnuPG 2.5.24 通过了 v4 签名、导入与撤销同步测试。
+
+| 操作 | GnuPG 2.5.25 | Sequoia `sq` 1.5.1 |
+| --- | --- | --- |
+| v4 软件签名子密钥的公开绑定、撤销回读 | 通过 | 通过 |
+| 显式安装一把 v4 软件签名子私钥并生成可验证的分离签名 | 通过 | 通过 |
+| v4 证书加传统 E，再加入 ML-KEM-768 + X25519 后导出比对 | 通过 | 通过 |
+| v6 证书的 X25519 E 公开绑定回读 | `--import` 退出码 2，未确认 | 通过 |
+| 同一 v6 证书加入 ML-KEM-768 + X25519 后回读 | `--import` 退出码 2，未确认 | 通过 |
+
+导出回读只验证公开包是否保留预期的绑定和撤销。它不证明目标工具能使用某个后量子私钥、自动选中某个 E 或解密相应邮件。v6 用户可只启用 `sq`。已知设备上的工具失败时，先查 `sync.json` 的 `desired`、`verified` 和 `error`，修复后运行 `arbor sync`，不要重复签发。
+
+## 尚需实机和部署验收
+
+- 非 FIPS 版 YubiKey 5 及其他 OpenPGP 卡的实际 PC/SC 访问、PIN 键盘、触摸、移除重插、换卡与历史消息解密。当前首版没有 v6 卡内私钥操作。
+- 实际 HKPS 目录的上传策略、大小限制、邮箱验证、传播延迟和缓存。实际 WKD 域名的 DNS、HTTPS、反向代理及缓存清理。测试未对外发布。
+- Linux 服务账户、凭据提供器、共享套接字组权限、系统计时器和跨主机备份流程。建议在使用真实身份前独立复核系统与代码安全。
+- 硬件或离线主密钥后端、自动主密钥撤销与迁移没有交付。首版仅提供受保护的文件签名器和 Sequoia `Signer` 接口，签发主机需要单独保护。

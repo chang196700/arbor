@@ -1,0 +1,38 @@
+[Unit]
+Description=Arbor device gateway for a local TLS proxy
+Requires=arbor-signer.service
+After=arbor-signer.service network.target
+PartOf=arbor-signer.service
+
+[Service]
+Type=exec
+User=arbor-gateway
+Group=arbor-gateway
+SupplementaryGroups=arbor
+RuntimeDirectory=arbor-gateway
+RuntimeDirectoryMode=0700
+StateDirectory=arbor-wkd
+StateDirectoryMode=0750
+UMask=0077
+ExecStart=/usr/local/bin/arbord gateway --socket /run/arbor/device.sock --proxy-socket /run/arbor-gateway/http.sock --wkd-root /var/lib/arbor-wkd
+ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do test -S /run/arbor-gateway/http.sock && exit 0; sleep 1; done; exit 1'
+Restart=on-failure
+RestartSec=3s
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

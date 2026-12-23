@@ -1,0 +1,42 @@
+[package]
+name = "arbor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+description = "Device-bound OpenPGP subkey issuance and management"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-openssl"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = "0.4"
+libc = "0.2"
+openssl = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+rpassword = "7"
+rusqlite = { version = "0.38", features = ["bundled", "fallible_uint"] }
+rustix = { version = "1", features = ["process"] }
+semver = "1"
+sequoia-openpgp = { version = "2.6", default-features = false, features = ["crypto-openssl", "compression-deflate"] }
+openpgp-card = { version = "0.8", optional = true }
+card-backend-pcsc = { version = "0.5", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync"] }
+zeroize = { version = "1", features = ["serde"] }
+z-base-32 = "0.1.5"
+
+[features]
+default = ["pcsc"]
+pcsc = ["dep:openpgp-card","dep:card-backend-pcsc"]
+vendored = ["openssl/vendored"]
+
+[profile.release]
+strip = "debuginfo"
+
+[profile.dev]
+debug = 1
