@@ -83,6 +83,8 @@ async fn handle(
                 "primary locked"
                 | "recovery mode"
                 | "outside renewal window"
+                | crate::protocol::PRIMARY_EXPIRY_LIMIT
+                | crate::protocol::LIFETIME_LIMIT
                 | "authorization changed; refresh first"
                 | "request rejected"
                 | "operation rejected"

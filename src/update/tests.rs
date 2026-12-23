@@ -11,6 +11,7 @@ fn release_mock() -> Release {
         prerelease: false,
         immutable: true,
         assets: vec![Asset {
+            id: 91,
             browser_download_url: format!(
                 "https://github.com/{REPOSITORY}/releases/download/v100.0.0/{name}"
             ),
@@ -61,6 +62,9 @@ fn only_stable_official_immutable_releases() {
 #[test]
 fn reject_missing_ambiguous_or_redirected_assets() {
     let mut r = release_mock();
+    r.assets[0].id = 0;
+    assert!(select(&r, Program::Client, None).is_err());
+    r.assets[0].id = 91;
     let name = r.assets[0].name.clone();
     r.assets[0].name = "arbor-other-arch".into();
     assert!(select(&r, Program::Client, None).is_err());

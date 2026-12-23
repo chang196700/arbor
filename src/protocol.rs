@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 pub const DOMAIN: &[u8] = b"Arbor/v1/device-request\0";
 pub const PROOF_TTL: u64 = 300;
 pub const REQUEST_SKEW: u64 = 90;
+pub(crate) const PRIMARY_EXPIRY_LIMIT: &str =
+    "primary key expiration prevents renewal; administrator review required";
+pub(crate) const LIFETIME_LIMIT: &str = "current lifetime policy cannot extend this subkey";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]

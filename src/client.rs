@@ -381,9 +381,20 @@ impl<T: Remote> Client<T> {
         let info = s
             .keys
             .iter()
-            .find(|k| k.sub == sub && k.owner && !k.frozen && !k.replacing)
+            .find(|k| k.sub == sub && k.owner && !k.frozen && !k.revoked && !k.replacing)
             .context("no renewable subkey")?;
-        let key = pgp::find(&pgp::parse_cert(&s.certificate)?, sub)?;
+        let end = info.expires.context("key does not expire")?;
+        let cert = pgp::parse_cert(&s.certificate)?;
+        // A short-lived primary may already cap a brand-new binding. No
+        // renewal can extend it, so do not leave an unfulfillable intent.
+        if let Some(expiry) = cert
+            .with_policy(&pgp::policy(), None)?
+            .primary_key()
+            .key_expiration_time()
+        {
+            ensure!(end < pgp::timestamp(expiry)?, PRIMARY_EXPIRY_LIMIT);
+        }
+        let key = pgp::find(&cert, sub)?;
         let intent = Intent {
             id: uuid()?,
             public: pgp::sub_packet(&key)?,

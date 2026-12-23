@@ -74,6 +74,7 @@ struct Release {
 }
 #[derive(Deserialize)]
 struct Asset {
+    id: u64,
     name: String,
     state: String,
     size: u64,
@@ -134,7 +135,10 @@ fn select<'a>(
         .next()
         .with_context(|| format!("release lacks {name}"))?;
     ensure!(
-        candidates.next().is_none() && a.state == "uploaded" && (1..=MAX_BINARY).contains(&a.size),
+        candidates.next().is_none()
+            && a.id != 0
+            && a.state == "uploaded"
+            && (1..=MAX_BINARY).contains(&a.size),
         "ambiguous, incomplete or oversized release asset"
     );
     ensure!(
@@ -201,6 +205,41 @@ fn github() -> Result<Client> {
         .build()?)
 }
 
+fn download(client: &Client, asset: &Asset) -> Result<reqwest::blocking::Response> {
+    let api = format!(
+        "https://api.github.com/repositories/{REPOSITORY_ID}/releases/assets/{}",
+        asset.id
+    );
+    let fetch = |url: &str| {
+        client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/octet-stream")
+            .timeout(Duration::from_secs(15 * 60))
+            .send()
+            .map_err(|e| e.without_url())
+    };
+    // Some networks reach the GitHub API but time out on github.com, or vice
+    // versa. Retry once before downloading any bytes. Never retry bad data.
+    let first = fetch(&api);
+    let retry = match &first {
+        Err(e) => e.is_connect() || e.is_timeout(),
+        Ok(r) => matches!(r.status().as_u16(), 403 | 404 | 408 | 429 | 500..=599),
+    };
+    let response = if retry {
+        eprintln!("GitHub asset API unavailable, retrying the official release URL");
+        fetch(&asset.browser_download_url)?
+    } else {
+        first?
+    };
+    ensure!(
+        response.status().as_u16() == 200
+            && response.content_length().is_none_or(|n| n == asset.size),
+        "invalid GitHub asset response ({})",
+        response.status()
+    );
+    Ok(response)
+}
+
 impl Options {
     pub fn run(self, program: Program) -> Result<Report> {
         let client = github()?;
@@ -257,17 +296,7 @@ impl Options {
             "Downloading {} from {} ({} bytes)",
             asset.name, release.tag_name, asset.size
         );
-        let response = client
-            .get(&asset.browser_download_url)
-            .timeout(Duration::from_secs(15 * 60))
-            .send()
-            .map_err(|e| e.without_url())?;
-        ensure!(
-            response.status().as_u16() == 200
-                && response.content_length().is_none_or(|n| n == asset.size),
-            "invalid GitHub asset response ({})",
-            response.status()
-        );
+        let response = download(&client, asset)?;
         install(&exe, &original, response, asset.size, &report)?;
         report.installed = true;
         Ok(report)

@@ -112,8 +112,13 @@ impl Authority {
         pgp::live(cert)?;
         let valid = cert.with_policy(&p, None)?;
         let mut limit = now().checked_add(lifetime).context("invalid lifetime")?;
-        if let Some(end) = valid.primary_key().key_expiration_time() {
-            limit = limit.min(pgp::timestamp(end)?);
+        let primary_expiry = valid
+            .primary_key()
+            .key_expiration_time()
+            .map(pgp::timestamp)
+            .transpose()?;
+        if let Some(end) = primary_expiry {
+            limit = limit.min(end);
         }
         ensure!(limit > now(), "expired primary");
         let old = match &intent.change {
@@ -157,10 +162,12 @@ impl Authority {
                     .context("not bound")?
                     .with_policy(&p, None)?;
                 let end = pgp::timestamp(ka.key_expiration_time().context("key does not expire")?)?;
+                ensure!(end <= now() + window, "outside renewal window");
                 ensure!(
-                    end <= now() + window && limit > end,
-                    "outside renewal window"
+                    primary_expiry.is_none_or(|expiry| end < expiry),
+                    PRIMARY_EXPIRY_LIMIT
                 );
+                ensure!(limit > end, LIFETIME_LIMIT);
                 ensure!(
                     !self.has_open_rotation(root, &sub)?,
                     "replacement already signed"

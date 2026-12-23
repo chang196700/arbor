@@ -165,6 +165,61 @@ fn renew_and_self_rotate() -> Result<()> {
 }
 
 #[test]
+fn expiring_primary_caps_renewal_without_creating_pending_work() -> Result<()> {
+    use arbor::openpgp::{cert::CertBuilder, serialize::SerializeInto};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir()?;
+    let auth = Authority::open(&tmp.path().join("server"))?;
+    let (primary, _) = CertBuilder::new()
+        .add_userid("Short-lived <short@example.org>")
+        .set_validity_period(Duration::from_secs(86_400))
+        .set_password(Some("primary".into()))
+        .generate()?;
+    let root = primary.fingerprint().to_hex();
+    auth.admin(Admin::Import {
+        expected: root.clone(),
+        secret: Blob(primary.as_tsk().to_vec()?),
+        pass: "primary".to_owned().into(),
+        auto: false,
+    })?;
+    let client = device(&auth, &tmp.path().join("device"), &root)?;
+    client.enroll(Some(invite(&auth, &root, None)?))?;
+    unlock(&auth, &root)?;
+    let mut intent = client.start(U::S, A::Curve25519, C::Local, Change::Issue, None)?;
+    let issued = client.submit(&intent.id)?;
+    let expected = "primary key expiration prevents renewal";
+    let tick = client.tick(false)?;
+    assert!(tick.renewed.is_empty());
+    assert_eq!(tick.attention.len(), 1);
+    assert!(
+        tick.attention[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(expected)
+    );
+    assert!(
+        client
+            .renewal(&issued.sub)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(expected)
+    );
+    assert!(client.pending_operations()?.is_empty());
+    // An older client may still send a renewal request.
+    intent.change = Change::Renew;
+    intent.id = uuid()?;
+    let err = client
+        .call(client.load()?.authorization, Action::Prepare { intent })
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains(expected));
+    assert_eq!(auth.certificate(&root)?.1, 2);
+    Ok(())
+}
+
+#[test]
 fn independent_credentials() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path();
