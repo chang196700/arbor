@@ -97,6 +97,34 @@ fn reject_missing_ambiguous_or_redirected_assets() {
 }
 
 #[test]
+fn slow_transfers_finish_within_the_download_budget() -> Result<()> {
+    let request =
+        asset_request(&github()?, &release_mock().assets[0].browser_download_url).build()?;
+    assert!(
+        request.timeout().is_none(),
+        "do not add a second transfer deadline"
+    );
+    let data = vec![42; 260_000];
+    let size = data.len() as u64;
+    let expected = digest(&data);
+    let duration = std::cell::Cell::new(Duration::ZERO);
+    let mut output = Vec::new();
+    // Four chunks plus EOF, spanning 25 simulated minutes.
+    receive_asset(&data[..], &mut output, size, &expected, || {
+        duration.set(duration.get() + Duration::from_secs(300));
+        duration.get()
+    })?;
+    assert_eq!(output, data);
+    assert_eq!(duration.get(), Duration::from_secs(25 * 60));
+    output.clear();
+    let err =
+        receive_asset(&data[..], &mut output, size, &expected, || DOWNLOAD_LIMIT).unwrap_err();
+    assert!(err.to_string().contains("exceeded one hour"));
+    assert!(output.is_empty());
+    Ok(())
+}
+
+#[test]
 fn candidate_verification_precedes_atomic_rename() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let exe = tmp.path().join("arbor");
@@ -107,6 +135,17 @@ fn candidate_verification_precedes_atomic_rename() -> Result<()> {
     let mut report = select(&release_mock(), Program::Client, None)?.1;
     let script = b"#!/bin/sh\necho 'arbor 100.0.0'\n";
     let size = script.len() as u64;
+    struct Interrupted;
+    impl Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+    let partial = (&script[..8]).chain(Interrupted);
+    let err = install(&exe, &before, partial, size, &report).unwrap_err();
+    assert!(err.to_string().contains("interrupted at 8 of"));
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    assert_eq!(fs::read(&exe)?, old);
     assert!(install(&exe, &before, &script[..], size, &report).is_err());
     report.sha256 = digest(script);
     assert!(install(&exe, &before, &script[..], size + 1, &report).is_err());

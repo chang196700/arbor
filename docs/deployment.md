@@ -16,7 +16,7 @@
 ```bash
 set -e
 repo=chang196700/arbor
-tag=v0.2.0
+tag=v0.2.1
 target=aarch64-apple-darwin
 program=arbor
 asset="$program-$target"
@@ -145,6 +145,7 @@ curl -fsS "$SERVER/healthz"
 
 - 默认查找最新稳定版。`--check` 只查询，`--tag vX.Y.Z` 选择特定发行版，`--reinstall` 允许用同版本官方文件覆盖当前程序。更新拒绝降级。无需 GitHub 登录或令牌。
 - 程序核对 GitHub 仓库 ID、不可变状态、平台、文件大小和 GitHub 提供的 SHA-256，验证版本输出后在同一目录内原子替换。优先使用 [GitHub 的 Release 资产接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)，连接超时或接口临时不可用时尝试官方发布直链。摘要不匹配时停止安装。内置更新信任 HTTPS 和 GitHub API，独立签名证明可用前文的 `gh` 命令复核。
+- 自 0.2.1 起，下载期间每分钟在标准错误输出进度。连接限时 12 秒，单次读操作限时 45 秒，接收文件的总时限为一小时。网络中断或校验失败时保留原程序。旧版在慢速连接上可能超过 15 分钟总时限。遇到这种情况，可按[首次安装](#首次安装)在可信电脑下载对应平台的文件，传至主机，再用 `arbord update --check --tag "$tag"` 返回的 `sha256` 复核。安装后重启两项服务。
 - `arbord update` 只替换磁盘文件。标准部署建议在维护窗口以 root 运行 `arbord update --restart`，实际安装后会重启两项服务，手动解锁状态会清除。若之前已替换文件，单独执行 `systemctl restart arbor-signer.service arbor-gateway.service`。重启异常时检查 `systemctl status` 与 `journalctl -u arbor-signer -u arbor-gateway`。
 - 升级前备份签发目录。发现下载或校验错误时保留原程序。遇到安装后的服务异常，核对版本、配置和数据库兼容性后再决定恢复方式。更新命令不会修改系统服务文件或 Tailscale 配置。
 

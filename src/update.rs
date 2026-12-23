@@ -14,7 +14,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const REPOSITORY: &str = "chang196700/arbor";
@@ -22,6 +22,7 @@ const REPOSITORY_ID: u64 = 1508432431;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const MAX_METADATA: u64 = 1024 * 1024;
 const MAX_BINARY: u64 = 128 * 1024 * 1024;
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 #[cfg(test)]
 mod tests;
@@ -205,16 +206,21 @@ fn github() -> Result<Client> {
         .build()?)
 }
 
+fn asset_request(client: &Client, url: &str) -> reqwest::blocking::RequestBuilder {
+    // The blocking client bounds each read. A RequestBuilder timeout
+    // would also interrupt a slow transfer that is still making progress.
+    client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+}
+
 fn download(client: &Client, asset: &Asset) -> Result<reqwest::blocking::Response> {
     let api = format!(
         "https://api.github.com/repositories/{REPOSITORY_ID}/releases/assets/{}",
         asset.id
     );
     let fetch = |url: &str| {
-        client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/octet-stream")
-            .timeout(Duration::from_secs(15 * 60))
+        asset_request(client, url)
             .send()
             .map_err(|e| e.without_url())
     };
@@ -303,6 +309,46 @@ impl Options {
     }
 }
 
+fn receive_asset(
+    source: impl Read,
+    mut stage: impl Write,
+    size: u64,
+    expected_sha256: &str,
+    elapsed: impl Fn() -> Duration,
+) -> Result<()> {
+    let mut reader = source.take(size + 1);
+    let mut hash = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    let mut length = 0;
+    let mut last_report = Duration::ZERO;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("GitHub download interrupted at {length} of {size} bytes"))?;
+        let age = elapsed();
+        ensure!(
+            age < DOWNLOAD_LIMIT,
+            "GitHub download exceeded one hour at {length} of {size} bytes"
+        );
+        if n == 0 {
+            break;
+        }
+        length += n as u64;
+        ensure!(length <= size, "oversized update");
+        hash.update(&buf[..n]);
+        stage.write_all(&buf[..n])?;
+        if age.saturating_sub(last_report) >= Duration::from_secs(60) {
+            eprintln!("Downloaded {length} of {size} bytes in {}s", age.as_secs());
+            last_report = age;
+        }
+    }
+    ensure!(
+        length == size && hex::encode(hash.finish()) == expected_sha256,
+        "update size or SHA-256 mismatch"
+    );
+    Ok(())
+}
+
 /// Do not modify the installed executable until all checks have passed.
 /// Dropping the temporary file on error leaves existing services untouched.
 fn install(
@@ -316,24 +362,8 @@ fn install(
     let mut stage = tempfile::Builder::new()
         .prefix(".arbor-update-")
         .tempfile_in(dir)?;
-    let mut reader = source.take(size + 1);
-    let mut hash = Sha256::new();
-    let mut buf = [0; 64 * 1024];
-    let mut length = 0;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        length += n as u64;
-        ensure!(length <= size, "oversized update");
-        hash.update(&buf[..n]);
-        stage.write_all(&buf[..n])?;
-    }
-    ensure!(
-        length == size && hex::encode(hash.finish()) == report.sha256,
-        "update size or SHA-256 mismatch"
-    );
+    let start = Instant::now();
+    receive_asset(source, &mut stage, size, &report.sha256, || start.elapsed())?;
     stage
         .as_file()
         .set_permissions(fs::Permissions::from_mode(before.mode() & 0o755))?;
