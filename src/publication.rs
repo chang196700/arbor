@@ -144,7 +144,8 @@ fn filtered(cert: &Cert, allowed: &BTreeSet<String>) -> Result<Blob> {
         );
     }
     let projected = Cert::from_packets(packets.into_iter())?;
-    let bytes = projected.export_to_vec()?;
+    let mut bytes = projected.export_to_vec()?;
+    pgp::compat::append_exports(&mut bytes, cert)?;
     let reloaded = Cert::from_bytes(&bytes)?;
     let policy = pgp::policy();
     ensure!(

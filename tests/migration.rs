@@ -64,7 +64,7 @@ fn separate_primary_and_single_subkey() -> Result<()> {
     assert!(import(cert.to_vec()?).is_err());
     assert!(!dir.join("server/keys").join(&root).exists());
     import(primary.clone())?;
-    assert!(import(primary).is_err());
+    assert_eq!(import(primary)?["status"], "unchanged");
     let d = device(&server, &dir.join("d"), &root)?;
     d.enroll(Some(invite(&server, &root, None)?))?;
     server.admin(Admin::Assign {

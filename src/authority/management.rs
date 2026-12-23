@@ -59,6 +59,7 @@ impl Admin {
             | Lock { .. }
             | Restore { .. }
             | Purge { .. }
+            | Merge { .. }
             | Import { .. }
             | Recovery { .. }
             | Reconcile { .. }

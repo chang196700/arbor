@@ -107,6 +107,8 @@ pub fn primary_bundle(input: &[u8], expected: &str) -> Result<Vec<u8>> {
         matches!(sk.secret(), SecretKeyMaterial::Encrypted(_)),
         "protect the primary before export"
     );
+    let public = pgp::compat::public(&cert)?;
+    let cert = public.insert_packets(Packet::SecretKey(sk))?.0;
     let serialized = cert
         .as_tsk()
         .set_filter(|k| k.fingerprint() == fp)
@@ -138,6 +140,10 @@ pub fn subkey_bundle(input: &[u8], expected: &str, sub: &str) -> Result<Vec<u8>>
         matches!(k.key().secret(), SecretKeyMaterial::Encrypted(_)),
         "protect the selected subkey first"
     );
+    let public = pgp::compat::public(&cert)?;
+    let cert = public
+        .insert_packets(Packet::SecretSubkey(k.key().clone()))?
+        .0;
     let serialized = cert
         .as_tsk()
         .set_filter(|k| k.fingerprint().to_hex() == sub)
@@ -237,7 +243,13 @@ impl<T: Remote> Client<T> {
             sync::verify_merged(&pgp::parse_cert(&prev.certificate)?, &c, false)?;
         }
         for k in &state.keys {
-            pgp::find(&c, &k.sub)?;
+            if pgp::find(&c, &k.sub).is_err() {
+                pgp::compat::find(&c, &k.sub)?;
+                ensure!(
+                    k.usage == Usage::E && k.custody == Custody::Managed && !k.owner,
+                    "unexpected GnuPG key assignment"
+                );
+            }
             if k.revoked {
                 ensure!(pgp::revoked(&c, &k.sub)?, "missing revocation");
             }
@@ -304,7 +316,7 @@ impl<T: Remote> Client<T> {
             .find(|k| k.sub == sub && k.owner && !k.frozen && k.custody != Custody::Card)
             .context("not an assigned software key")?;
         let cert = pgp::parse_cert(&s.certificate)?;
-        pgp::verify_binding(&cert, sub, info.usage, None)?;
+        pgp::verify_existing(&cert, sub, info.usage)?;
         let bundle = Cert::from_bytes(input)?;
         ensure!(
             !bundle.primary_key().key().has_secret() && bundle.fingerprint() == cert.fingerprint(),
@@ -323,16 +335,7 @@ impl<T: Remote> Client<T> {
         } else {
             k
         };
-        if info.usage == Usage::E {
-            challenge::test_secret(&k)?;
-        } else {
-            pgp::verify_proof(
-                &cert,
-                k.parts_as_public(),
-                &pgp::sign_proof(&cert, &k, b"Arbor/v1/local")?,
-                b"Arbor/v1/local",
-            )?;
-        }
+        pgp::test_subkey(&cert, &k, info.usage)?;
         self.save_key(k)
     }
 
@@ -604,7 +607,7 @@ impl<T: Remote> Client<T> {
         self.check_version(sub, k.version)?;
         let key = self.local_key(sub)?;
         let cert = pgp::parse_cert(&state.certificate)?;
-        pgp::verify_binding(&cert, sub, Usage::E, None)?;
+        pgp::verify_existing(&cert, sub, k.usage)?;
         ensure!(
             &pgp::find(&cert, sub)? == key.parts_as_public(),
             "key mismatch"
@@ -630,7 +633,11 @@ impl<T: Remote> Client<T> {
             version == k.version + 1 && received == sub && digest(&ciphertext.0) == checksum,
             "upload mismatch"
         );
-        challenge::test_secret(&pgp::unlock(pgp::parse_secret(&ciphertext)?, pass)?)?;
+        pgp::test_subkey(
+            &cert,
+            &pgp::unlock(pgp::parse_secret(&ciphertext)?, pass)?,
+            k.usage,
+        )?;
         let Reply::Stored { sub: s, version: v } = self.call(
             state.authorization,
             Action::ConfirmUpload {
@@ -673,7 +680,7 @@ impl<T: Remote> Client<T> {
             .context("no download grant")?;
         self.check_version(sub, k.version)?;
         let cert = pgp::parse_cert(&s.certificate)?;
-        pgp::verify_binding(&cert, sub, Usage::E, None)?;
+        pgp::verify_existing(&cert, sub, k.usage)?;
         let Reply::Cipher {
             sub: returned,
             ciphertext,
@@ -691,15 +698,22 @@ impl<T: Remote> Client<T> {
             returned == sub && version == k.version && version > 0,
             "unexpected escrow version; refresh"
         );
-        let packet = pgp::parse_secret(&ciphertext)?;
-        ensure!(
-            &pgp::find(&cert, sub)? == packet.parts_as_public(),
-            "unexpected escrow key"
-        );
-        let key = pgp::unlock(packet, pass)?;
-        challenge::test_secret(&key)?;
+        if pgp::find(&cert, sub).is_ok() {
+            let packet = pgp::parse_secret(&ciphertext)?;
+            ensure!(
+                &pgp::find(&cert, sub)? == packet.parts_as_public(),
+                "unexpected escrow key"
+            );
+            let clear = pgp::unlock(packet, pass)?;
+            pgp::test_subkey(&cert, &clear, k.usage)?;
+            self.save_key(clear)?;
+        } else {
+            let key = pgp::compat::find(&cert, sub)?;
+            let body = pgp::compat::open(&self.profile.primary, &key, &ciphertext, pass)?;
+            let local = pgp::compat::seal(&self.profile.primary, &key, &body, &self.password)?;
+            write_atomic(&self.local_path(sub)?, &local.0, false)?;
+        }
         self.record_version(sub, version)?;
-        self.save_key(key)?;
         Ok(version)
     }
 }

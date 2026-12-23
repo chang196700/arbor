@@ -53,18 +53,71 @@ HTTPS 管理员有该签发器内所有主密钥的日常管理权，包括删�
 
 ## 导入已有主密钥
 
-先离线备份主密钥和撤销凭据。使用 `sec` 下面的完整主指纹，去掉空格。v4 为 40 位十六进制，v6 为 64 位。输入文件必须包含可导出、可认证、受口令保护的主私钥。离线占位符和仅存于卡内的主私钥无法用于文件签发器。
+先离线备份密钥和撤销凭据。`sec` 下的完整主指纹去掉空格后，v4 为 40 位十六进制，v6 为 64 位。首次导入需要可导出、具备认证能力、受口令保护的主私钥。卡内主私钥和离线占位符不能用于文件签发器。
 
 ```sh
-gpg --list-secret-keys --with-fingerprint
+gpg --list-secret-keys --with-fingerprint --with-subkey-fingerprint
 PRIMARY='完整主指纹'
+arbor admin import --primary "$PRIMARY" --from-gpg --managed --dry-run
+```
+
+预览在本机读取公开证书和 GnuPG 持钥标记，无需管理连接，不会导出私钥。`storage` 标明 `software`、`card`、`missing` 或 `stub`，`eligible` 表示密钥可以选择，`selected` 表示本次已选。按 `fingerprint` 复制完整子指纹，不要使用短 ID 或截断的分组显示。需要指定 GnuPG 密钥库时添加 `--gpg-home /private/gnupg`。
+
+下列方式任选一种。之后可以重复执行或更改所选子密钥，补齐缺失的密文。
+
+```sh
+# 默认仅导入主密钥和完整公开证书
 arbor admin import --primary "$PRIMARY" --from-gpg
+
+# 选择指定的两把软件子密钥
+arbor admin import --primary "$PRIMARY" --from-gpg --managed "$SUB1,$SUB2"
+
+# 按用途选择已有的签名和认证子密钥
+arbor admin import --primary "$PRIMARY" --from-gpg --managed s,a
+
+# 包含所有符合条件的软件 S、A、E，跳过卡片和占位符
+arbor admin import --primary "$PRIMARY" --from-gpg --managed
+
+# 从同一身份的 OpenPGP 备份导入，选取软件 E
+arbor admin import --primary "$PRIMARY" --file /private/backup.pgp --managed e
 arbor admin show "$PRIMARY"
 ```
 
-如需指定 GnuPG 密钥库，加 `--gpg-home /private/gnupg`。使用现有备份时，将上面的导入命令换为 `arbor admin import --primary "$PRIMARY" --file /private/backup.pgp`。两种方式都会在本机验证主指纹并剔除子私钥。原文件和本机密钥库保持不变。客户端读取上限为 16 MiB，过滤后的导入包最多 4 MiB。
+**口令分别用于什么**
 
-GnuPG 可能先提示输入导出口令。Arbor 会另行询问主密钥口令，签发器用它解密、试签并重新保护主密钥。**签发主机必须可信**。导入后默认锁定。相同主指纹无法重复导入以覆盖已有记录。若回执丢失，先查 `arbor admin info`。
+- GnuPG 可能先通过 pinentry 询问导出口令。客户端单独导出公开证书，再单独请求主私钥和每一把选中的子私钥，避免混合证书整套导出失败。任意一次请求异常都会中止本批导入。
+- 首次导入时，Arbor 会询问主密钥口令，签发器用其解密、试签并重新保护主密钥。**签发主机必须可信**。新主密钥导入后保持锁定。
+- 仅在有新增托管项时设置独立的托管口令。请勿复用主密钥、源子密钥或设备口令。源子密钥口令与主密钥不同或本次没有导出主密钥时，客户端可能另行询问源口令。托管口令和单独输入的源口令留在本机。非交互模式下 `--password-file`、`--source-pass-file`、`--escrow-pass-file` 分别指定仅本人可读的凭据文件。
+
+**重复导入会发生什么**
+
+同一主指纹在服务端已有记录时，客户端无需再次导出主私钥，可以使用纯公钥文件、部分子密钥备份或 GnuPG。每次处理一张证书。客户端读取单个输入上限为 16 MiB，发送的证书包最多 4 MiB。服务端合并 UID、子密钥、签名和撤销，保留原有主私钥、解锁配置、标签、策略及有效的设备授权。旧备份不能撤回已经合并的撤销。停用的身份需要先 `restore`。
+
+| 输出 | 含义 |
+| --- | --- |
+| `status: imported` | 首次录入主密钥 |
+| `status: merged` | 公开证书有更新，或补充了子私钥密文 |
+| `status: unchanged` | 无需改动，可以安全重试 |
+| `managed_added` / `managed_kept` | 本次新增以及保留原密文的子密钥指纹 |
+
+只有公开证书发生变化时才增加 `revision`，按已有 UID 白名单重新安排发布，并清理基于旧证书的未完成申请。若发布设置不再适用，目标会标记为 `needs-review`。导入不会给设备自动授权，不会覆盖现有密文或把已登记的设备专用、卡内子密钥转成托管。发生冲突时本批回滚。通信中断后可查 `arbor admin show "$PRIMARY"` 或重试。
+
+**领取与恢复**
+
+```sh
+# 管理员授权一台已注册设备
+arbor admin grant "$PRIMARY" "$DEVICE" "$SUB"
+# 在目标设备执行
+arbor download "$SUB"
+arbor sync --gpg-home "$HOME/.gnupg"
+arbor install "$SUB" --target gpg --confirm
+# 管理员撤回后续领取权限
+arbor admin grant "$PRIMARY" "$DEVICE" "$SUB" --withdraw
+```
+
+领取后密钥由设备口令保护。`install` 是单独的显式操作。授权不会授予续期或换口令权限，撤回授权无法收回已有副本。S 和 A 的副本可用于代表相同身份签名或认证，请限制领取设备。
+
+GnuPG v4 证书上的 `ky768_cv25519` 和 `ky1024_cv448` 使用 GnuPG v5 子密钥格式。Arbor 支持验证绑定、保留原指纹、加密托管和恢复至支持该算法的 GnuPG。恢复保留原 GnuPG 保护，请同时保留原口令和独立托管口令。不要给这两类密钥的 `install` 指定 `--protection-file`。它们不能通过 `sq` 恢复或在 Arbor 内签发、续期、签发撤销。需要撤销时在 GnuPG 中操作后重新导入公开证书。标准 RFC 9980 ML-KEM 走独立的原生路径。
 
 ## 新建主密钥
 

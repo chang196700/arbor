@@ -54,7 +54,7 @@ fn upgraded_v1_preserves_service_identity_certificates_and_access() -> Result<()
     let db = rusqlite::Connection::open(home.join("arbor.sqlite3"))?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
-        2
+        3
     );
     assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     assert_eq!(

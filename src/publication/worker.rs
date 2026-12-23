@@ -35,6 +35,7 @@ fn read_body(response: Response) -> Result<Cert> {
     ensure!(data.len() <= MAX_BODY, "read-back response too large");
     let cert = Cert::from_bytes(&data)?;
     ensure!(!cert.is_tsk(), "directory returned private data");
+    pgp::compat::no_opaque_secrets(&cert)?;
     Ok(cert)
 }
 
@@ -85,6 +86,7 @@ fn check_owner(path: &Path, fp: &str) -> Result<Option<Cert>> {
                 !old.is_tsk() && old.fingerprint().to_hex() == fp,
                 "WKD file belongs to another primary"
             );
+            pgp::compat::no_opaque_secrets(&old)?;
             Ok(Some(old))
         }
     }
@@ -125,8 +127,12 @@ impl Publisher {
             Destination::Hkps(origin) => {
                 let url = https_origin(origin)?.join("pks/add")?;
                 for c in &job.copies {
-                    let armor =
-                        String::from_utf8(pgp::parse_cert(&c.certificate)?.armored().to_vec()?)?;
+                    use crate::openpgp::armor::{Kind, Writer};
+                    use std::io::Write;
+                    pgp::parse_cert(&c.certificate)?;
+                    let mut writer = Writer::new(Vec::new(), Kind::PublicKey)?;
+                    writer.write_all(&c.certificate.0)?;
+                    let armor = String::from_utf8(writer.finalize()?)?;
                     let response = self
                         .client
                         .post(url.clone())

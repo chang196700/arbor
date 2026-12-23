@@ -58,7 +58,7 @@ impl Authority {
             |row| row.get(0),
         )?;
         ensure!(ok, "subkey not owned, wrong usage or key frozen");
-        pgp::verify_binding(cert, sub, usage, None)?;
+        pgp::verify_existing(cert, sub, usage)?;
         pgp::find(cert, sub)
     }
 
@@ -86,7 +86,9 @@ impl Authority {
             "future creation time"
         );
         ensure!(
-            intent.custody == Custody::Local || intent.usage == Usage::E,
+            intent.custody == Custody::Local
+                || intent.usage == Usage::E
+                || (intent.custody == Custody::Managed && intent.change == Change::Renew),
             "only encryption subkeys may be managed or on card"
         );
         ensure!(

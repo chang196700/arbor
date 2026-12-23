@@ -381,6 +381,19 @@ exec "$TEST_ARBOR_SERVER" --home server admin-stdio
         fs::read(dir.join("export.pgp"))?,
         fs::read(backup.join("public.pgp"))?
     );
+    for via in ["ssh", "https"] {
+        let repeat = admin(&[
+            "--via",
+            via,
+            "import",
+            "--primary",
+            fp,
+            "--file",
+            "export.pgp",
+        ])?;
+        assert_eq!(repeat["status"], "unchanged");
+        assert_eq!(repeat["unlocked"], true);
+    }
     assert!(admin(&["export", fp, "--out", "invite"]).is_err());
     assert_eq!(
         admin(&["--via", "https", "delete", fp])?["recoverable"],
@@ -475,7 +488,7 @@ exec gpg --batch --no-tty --pinentry-mode loopback --passphrase-file primary.pas
             .output()?;
         ensure!(
             output.status.success(),
-            "{}",
+            "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(output.stdout)
@@ -529,5 +542,223 @@ exec gpg --batch --no-tty --pinentry-mode loopback --passphrase-file primary.pas
     assert!(!cert.is_tsk());
     assert_eq!(fs::read_dir(dir.join("server/keys"))?.count(), 1);
     assert!(!dir.join("unused").exists());
+    // Add the remaining key types later to test additive imports against an
+    // unlocked signer. A full GPG secret export can fail for this combination.
+    for (alg, usage) in [
+        ("ed25519", "sign"),
+        ("ed25519", "auth"),
+        ("kyber768_cv25519", "encr"),
+        ("kyber1024_cv448", "encr"),
+    ] {
+        gpg(&["--quick-add-key", &fp, alg, usage, "1d"])?;
+    }
+    let raw = gpg(&["--export", &fp])?;
+    let all = pgp::parse_cert(&Blob(raw))?;
+    let hybrids = pgp::compat::keys(&all)?;
+    assert_eq!(hybrids.len(), 2);
+    let selected = admin(&[
+        "import",
+        "--primary",
+        &fp,
+        "--from-gpg",
+        "--gpg-home",
+        "gpg-home",
+        "--managed",
+        "--dry-run",
+    ])?;
+    assert_eq!(selected["selected"], 5);
+    let subset = admin(&[
+        "import",
+        "--primary",
+        &fp,
+        "--from-gpg",
+        "--gpg-home",
+        "gpg-home",
+        "--managed",
+        "s,a",
+        "--dry-run",
+    ])?;
+    assert_eq!(subset["selected"], 2);
+    assert_eq!(admin(&["show", &fp])?["revision"], 1);
+    let target = arbor::publication::Settings {
+        destination: arbor::publication::Destination::Wkd,
+        uids: vec!["Fixture <test@example.org>".to_owned()],
+    };
+    let projected = target.project(&all)?;
+    assert_eq!(projected.len(), 1);
+    let copy = pgp::parse_cert(&projected[0].certificate)?;
+    assert_eq!(pgp::compat::keys(&copy)?.len(), 2);
+    assert_eq!(copy.userids().count(), 1);
+    assert!(!copy.is_tsk());
+    let first = hybrids[0].fp.as_str();
+    let exact = gpg(&["--export-secret-subkeys", &format!("{first}!")])?;
+    use arbor::openpgp::{Cert, parse::Parse};
+    let opaque = Cert::from_bytes(&exact)?;
+    assert!(pgp::compat::no_opaque_secrets(&opaque).is_err());
+    assert!(pgp::public_bytes(&opaque.clone().strip_secret_key_material()).is_err());
+    let clean = pgp::compat::public(&opaque)?;
+    assert_eq!(pgp::compat::keys(&clean)?[0].fp, first);
+    let secret = pgp::compat::secret(&opaque, &hybrids[0])?;
+    let mut sealed = pgp::compat::seal(&fp, &hybrids[0], &secret, "separate")?;
+    assert!(pgp::compat::open(&fp, &hybrids[1], &sealed, "separate").is_err());
+    assert!(pgp::compat::open(&"0".repeat(40), &hybrids[0], &sealed, "separate").is_err());
+    sealed.0[60] ^= 1;
+    assert!(pgp::compat::open(&fp, &hybrids[0], &sealed, "separate").is_err());
+    write_new(&dir.join("escrow.pass"), b"test wrapping only")?;
+    write_new(&dir.join("device.pass"), b"test device only")?;
+    write_new(&dir.join("one.pgp"), &exact)?;
+    let one = admin(&[
+        "import",
+        "--primary",
+        &fp,
+        "--file",
+        "one.pgp",
+        "--managed",
+        first,
+        "--escrow-pass-file",
+        "escrow.pass",
+    ])?;
+    assert_eq!(one["managed_added"], serde_json::json!([first]));
+    assert_eq!(one["unlocked"], true);
+    let managed = admin(&[
+        "import",
+        "--primary",
+        &fp,
+        "--from-gpg",
+        "--gpg-home",
+        "gpg-home",
+        "--managed",
+        "--escrow-pass-file",
+        "escrow.pass",
+    ])?;
+    assert_eq!(managed["status"], "merged");
+    assert_eq!(managed["managed_added"].as_array().unwrap().len(), 4);
+    assert_eq!(managed["managed_kept"], serde_json::json!([first]));
+    let show = admin(&["show", &fp])?;
+    assert_eq!(show["escrow"].as_array().unwrap().len(), 5);
+    assert!(show["grants"].as_array().unwrap().is_empty());
+    let again = admin(&[
+        "import",
+        "--primary",
+        &fp,
+        "--from-gpg",
+        "--gpg-home",
+        "gpg-home",
+        "--managed",
+    ])?;
+    assert_eq!(again["status"], "unchanged");
+    assert_eq!(again["managed_kept"].as_array().unwrap().len(), 5);
+    assert_eq!(admin(&["show", &fp])?, show);
+    let info = admin(&["info"])?;
+    let device = |args: &[&str]| -> Result<Value> {
+        let data = command(
+            Path::new(env!("CARGO_BIN_EXE_arbor")),
+            &[
+                &["--home", "device", "--password-file", "device.pass"][..],
+                args,
+            ]
+            .concat(),
+        )?;
+        Ok(serde_json::from_slice(&data)?)
+    };
+    let d = device(&[
+        "init",
+        "--primary",
+        &fp,
+        "--service",
+        info["service"].as_str().unwrap(),
+        "--server",
+        &format!("unix://{}", dir.join("server/device.sock").display()),
+    ])?;
+    let id = d["device"].as_str().unwrap();
+    admin(&["invite", &fp, "--device", id, "--out", "invite"])?;
+    device(&["enroll", "--invitation-file", "invite"])?;
+    let ids = show["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["fp"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(device(&["download", first, "--escrow-pass-file", "escrow.pass"]).is_err());
+    admin(&["grant", &fp, id, &ids.join(",")])?;
+    let result = device(&[
+        "download",
+        &ids.join(","),
+        "--escrow-pass-file",
+        "escrow.pass",
+    ])?;
+    assert_eq!(result["downloaded"].as_array().unwrap().len(), 5);
+    let signing = show["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["usage"] == "s")
+        .unwrap()["fp"]
+        .as_str()
+        .unwrap();
+    admin(&[
+        "assign",
+        &fp,
+        id,
+        signing,
+        "--usage",
+        "s",
+        "--custody",
+        "managed",
+    ])?;
+    device(&[
+        "import-sub",
+        signing,
+        "--from-gpg",
+        "--gpg-home",
+        "gpg-home",
+        "--source-pass-file",
+        "primary.pass",
+    ])?;
+    let target = dir.join("restored");
+    device(&["sync", "--gpg-home", target.to_str().unwrap()])?;
+    for sub in ids {
+        let mut args = vec!["install", sub, "--target", "gpg", "--confirm"];
+        if !hybrids.iter().any(|k| k.fp == sub) {
+            args.extend(["--protection-file", "primary.pass"]);
+        }
+        device(&args)?;
+    }
+    let restored = |args: &[&str]| {
+        command(
+            &helper,
+            &[&["--no-options", "--homedir", "restored"][..], args].concat(),
+        )
+    };
+    let listing = String::from_utf8(restored(&["--with-colons", "--list-secret-keys", &fp])?)?;
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.starts_with("sec:") && line.split(':').nth(14) == Some("#"))
+    );
+    assert_eq!(
+        listing
+            .lines()
+            .filter(|line| line.starts_with("ssb:") && line.split(':').nth(14) == Some("+"))
+            .count(),
+        5
+    );
+    for key in hybrids {
+        let message = restored(&[
+            "--trust-model",
+            "always",
+            "--recipient",
+            &format!("{}!", key.fp),
+            "--output",
+            "-",
+            "--encrypt",
+            "public.pgp",
+        ])?;
+        fs::write(dir.join("message.pgp"), message)?;
+        assert_eq!(
+            restored(&["--output", "-", "--decrypt", "message.pgp"])?,
+            fs::read(dir.join("public.pgp"))?
+        );
+    }
     Ok(())
 }

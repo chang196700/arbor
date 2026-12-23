@@ -33,16 +33,17 @@ impl Authority {
 
     fn check_access(&self, root: &str, sub: &str) -> Result<()> {
         self.escrow_ready(root, sub)?;
-        let ok: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1
-                FROM subjects
-                WHERE root=? AND fp=? AND custody='managed' AND usage='e' AND frozen IS NULL
-                AND revoked=0)",
-            params![root, sub],
-            |row| row.get(0),
-        )?;
-        ensure!(ok, "no such active managed encryption subkey");
-        Ok(())
+        let usage: String = self
+            .db
+            .query_row(
+                "SELECT usage FROM subjects WHERE root=? AND fp=?
+             AND custody='managed' AND frozen IS NULL AND revoked=0",
+                params![root, sub],
+                |row| row.get(0),
+            )
+            .context("no such active managed subkey")?;
+        let (cert, _) = self.certificate(root)?;
+        pgp::verify_existing(&cert, sub, serde_json::from_value(Value::String(usage))?)
     }
 
     fn activate(&self, root: &str, id: &str, scope: &Permissions) -> Result<()> {
@@ -114,7 +115,7 @@ impl Authority {
         let root = &r.primary;
         let (cert, revision) = self.certificate(root)?;
         let mut keys = Vec::new();
-        let mut stmt=self.db.prepare("SELECT fp,usage,custody,frozen IS NOT NULL,revoked,owner=?2,
+        let mut stmt=self.db.prepare("SELECT fp,usage,custody,frozen IS NOT NULL,revoked,owner IS ?2,
         EXISTS(SELECT 1 FROM grants WHERE root=?1 AND sub=s.fp AND device=?2),
         coalesce((SELECT version FROM escrow WHERE root=?1 AND sub=s.fp AND active=1),0),
         EXISTS(SELECT 1 FROM operations WHERE root=?1 AND (old=s.fp OR sub=s.fp) AND status='confirm')
@@ -123,19 +124,24 @@ impl Authority {
         let policy = pgp::policy();
         while let Some(row) = rows.next()? {
             let sub: String = row.get(0)?;
-            let key = pgp::find(&cert, &sub)?;
-            let expires = cert
-                .keys()
-                .subkeys()
-                .find(|k| k.key().fingerprint().to_hex() == sub)
-                .and_then(|k| k.with_policy(&policy, None).ok())
-                .and_then(|k| k.key_expiration_time())
-                .map(pgp::timestamp)
-                .transpose()?;
+            let (algorithm, algorithm_id, expires) = if let Ok(key) = pgp::find(&cert, &sub) {
+                let expires = cert
+                    .keys()
+                    .subkeys()
+                    .find(|k| k.key().fingerprint().to_hex() == sub)
+                    .and_then(|k| k.with_policy(&policy, None).ok())
+                    .and_then(|k| k.key_expiration_time())
+                    .map(pgp::timestamp)
+                    .transpose()?;
+                (pgp::describe(&key), u8::from(key.pk_algo()), expires)
+            } else {
+                let k = pgp::compat::find(&cert, &sub)?;
+                (k.algorithm.to_owned(), 8, k.expires)
+            };
             keys.push(Subject {
                 sub,
-                algorithm: pgp::describe(&key),
-                algorithm_id: key.pk_algo().into(),
+                algorithm,
+                algorithm_id,
                 usage: serde_json::from_value(Value::String(row.get(1)?))?,
                 custody: serde_json::from_value(Value::String(row.get(2)?))?,
                 frozen: row.get(3)?,
@@ -379,10 +385,10 @@ impl Authority {
                 let (c, _) = self.certificate(&root)?;
                 let key = pgp::find(&c, &sub)?;
                 pgp::check_algorithm(&key, usage, true)?;
-                pgp::verify_binding(&c, &sub, usage, None)?;
+                pgp::verify_existing(&c, &sub, usage)?;
                 ensure!(
-                    custody == Custody::Local || usage == Usage::E,
-                    "only encryption subkeys may be shared or card-managed"
+                    custody != Custody::Card || usage == Usage::E,
+                    "only encryption subkeys may be card-managed"
                 );
                 ensure!(
                     custody != Custody::Card || key.version() == 4,
@@ -396,7 +402,12 @@ impl Authority {
                     )?,
                     "frozen"
                 );
-                self.add_subject(&root, &device, &sub, usage, custody)?;
+                let assigned=custody==Custody::Managed && self.db.execute(
+                    "UPDATE subjects SET owner=? WHERE root=? AND fp=? AND owner IS NULL AND custody='managed' AND usage=? AND frozen IS NULL AND revoked=0",
+                    params![device,root,sub,serde_json::to_value(usage)?.as_str()])?==1;
+                if !assigned {
+                    self.add_subject(&root, &device, &sub, usage, custody)?;
+                }
                 self.audit(&root, Some(&device), Some(&sub), "assign-existing")?;
                 json!({"assigned":sub})
             }
@@ -493,6 +504,9 @@ impl Authority {
             "revoked_uids":cert.userids().filter(|u|matches!(u.revocation_status(&pgp::policy(), None), crate::openpgp::types::RevocationStatus::Revoked(_))).map(|u|u.userid().to_string()).collect::<Vec<_>>(),
             "uids":cert.userids().map(|u|u.userid().to_string()).collect::<Vec<_>>(),
             "subkeys":cert.keys().subkeys().map(|k|json!({"fingerprint":k.key().fingerprint().to_hex(),"algorithm":pgp::describe(k.key()),"algorithm_id":u8::from(k.key().pk_algo())})).collect::<Vec<_>>()});
+        for k in pgp::compat::keys(&cert)? {
+            result["subkeys"].as_array_mut().context("invalid subkey list")?.push(json!({"fingerprint":k.fp,"algorithm":k.algorithm,"algorithm_id":8,"version":5,"gpg_only":true,"revoked":k.revoked}));
+        }
         for (table, cols) in [
             ("devices", "id,state,permissions,auth"),
             ("subjects", "fp,owner,usage,custody,frozen,revoked"),

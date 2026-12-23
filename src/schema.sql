@@ -29,8 +29,9 @@ CREATE TABLE IF NOT EXISTS devices (
   auth INTEGER NOT NULL DEFAULT 1, permissions TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(root,id)
 );
 CREATE TABLE IF NOT EXISTS subjects (
-  root TEXT NOT NULL REFERENCES roots, fp TEXT NOT NULL, owner TEXT NOT NULL,
+  root TEXT NOT NULL REFERENCES roots, fp TEXT NOT NULL, owner TEXT,
   usage TEXT NOT NULL, custody TEXT NOT NULL, frozen TEXT, revoked INTEGER NOT NULL DEFAULT 0,
+  CHECK(owner IS NOT NULL OR custody='managed'),
   PRIMARY KEY(root,fp), FOREIGN KEY(root,owner) REFERENCES devices(root,id)
 );
 CREATE TABLE IF NOT EXISTS invites (
@@ -92,4 +93,4 @@ CREATE VIEW pending_targets AS
       OR ((last_error='withdraw-wkd' OR root IN (SELECT root FROM root_metadata WHERE deleted_at IS NOT NULL))
           AND EXISTS(SELECT 1 FROM wkd_paths w WHERE w.root=t.root AND w.name=t.name))
     );
-PRAGMA user_version=2;
+PRAGMA user_version=3;

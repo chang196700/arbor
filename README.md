@@ -1,6 +1,6 @@
 # Arbor
 
-Arbor 用已有或新建的 OpenPGP 主密钥给设备签发子密钥。设备保留专用私钥，服务端用主密钥签发标准绑定、更新期限和撤销子密钥。需要跨设备解密时，用户可单独选择软件 E 子密钥，在本地用独立口令保护后再上传密文。
+Arbor 用已有或新建的 OpenPGP 主密钥给设备签发子密钥。设备保留专用私钥，服务端用主密钥签发标准绑定、更新期限和撤销子密钥。已有软件签名（S）、认证（A）和加密（E）子密钥可以按指纹选择，在本机用独立口令加密后托管。智能卡私钥留在卡上。
 
 本仓库提供 Rust 实现、设备与管理客户端 `arbor`、服务端 `arbord` 和可重复运行的测试。使用真实身份前，请先用测试密钥验证部署、备份和恢复。离线保存原始主密钥和撤销凭据。
 
@@ -21,7 +21,7 @@ sudo /usr/local/bin/arbord update --restart
 
 ## 从本机管理远程签发器
 
-安装 0.2.0 或更高版本的客户端与服务端后，在已核对 SSH 主机密钥的电脑上执行以下命令。SSH 账户需要能访问签发器的管理套接字。
+安装 0.3.0 或更高版本的客户端与服务端后，在已核对 SSH 主机密钥的电脑上执行以下命令。SSH 账户需要能访问签发器的管理套接字。
 
 ```sh
 arbor admin init --ssh root@signer.example.org
@@ -33,7 +33,7 @@ arbor admin edit "$PRIMARY" --label work
 arbor admin show "$PRIMARY"
 ```
 
-`init` 保存连接与服务标识。标准部署无需指定远程目录。`import` 在本机剔除所有子私钥，受保护的主私钥和公开证书发送至可信签发器，签发器会使用口令解密验证。也可以用 `arbor admin create --uid 'Example <me@example.org>'` 在本机新建主密钥，先保存备份与撤销凭据，再导入。
+`init` 保存连接与服务标识。标准部署无需指定远程目录。首次 `import` 默认只向可信签发器发送受保护的主私钥、验证口令和公开证书。重复导入会按主指纹合并，保留现有密文、设备授权、策略和锁定状态。也可以用 `arbor admin create --uid 'Example <me@example.org>'` 在本机新建主密钥，先保存备份与撤销凭据，再导入。
 
 [客户端管理指南](docs/administration.md)介绍独立 HTTPS 凭据、设备授权、证书编辑和删除恢复。管理端可以同时配置 SSH 与 HTTPS，单次选择用 `arbor admin --via https info`。
 
@@ -81,7 +81,16 @@ arbor admin unlock "$PRIMARY" --seconds 900
 arbor admin info
 ```
 
-导入时验证口令、主指纹和试签结果，成功后保持锁定。`unlock` 只解锁指定主密钥。默认签发期限 90 天，最后 14 天可自动续期，均受主密钥到期时间限制。通过第二次 `import` 添加其他主密钥，各自维护策略和证书版本。
+首次导入时验证口令、主指纹和试签结果，成功后保持锁定。`unlock` 只解锁指定主密钥。默认签发期限 90 天，最后 14 天可自动续期，均受主密钥到期时间限制。通过第二次 `import` 添加其他主密钥，各自维护策略和证书版本。
+
+如需同时托管已有软件子私钥，先预览，再按用途或完整子指纹选择。同一命令可以重复执行。省略 `--managed` 时仅处理主密钥和公开证书。
+
+```sh
+arbor admin import --primary "$PRIMARY" --from-gpg --managed --dry-run
+arbor admin import --primary "$PRIMARY" --from-gpg --managed "$SUB1,$SUB2"
+```
+
+单独写 `--managed` 会选择全部有效且受支持的软件 S、A、E。签名和认证密钥的每个副本都能代表同一身份，建议只向确有需要的设备授权。详见[导入与合并](docs/administration.md#导入已有主密钥)。
 
 ### 3. 注册设备
 
@@ -145,9 +154,9 @@ arbor status
 | `slhdsa128s`、`slhdsa128f`、`slhdsa256s` | SLH-DSA-SHAKE，S 或 A | v6 |
 | 已有 RSA 3072 / 4096 | 导入已有主密钥，沿用和续期已经绑定的子密钥，拒绝新增 RSA 绑定 | 按导入身份核验 |
 
-依照 [RFC 9580 的绑定格式](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1.8)，设备对主钥和子钥产生 `0x19` 反向签名。Arbor 对 S 和纯 A 都要求该签名，并另验一次新鲜的持钥证明。签发器在 `0x18` 绑定签名中嵌入反向签名。E 使用单收件人的 OpenPGP 加密挑战。续期按子密钥原始创建时间计算新的有效期。撤销使用 `0x28`。七种后量子算法的组合与版本限制见 [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html#section-2.1)。
+依照 [RFC 9580 的绑定格式](https://www.rfc-editor.org/rfc/rfc9580.html#section-5.2.1.8)，设备对主钥和子钥产生 `0x19` 反向签名。Arbor 签发和续期时对 S 和纯 A 都要求该签名，并另验一次新鲜的持钥证明。签发器在 `0x18` 绑定签名中嵌入反向签名。E 使用单收件人的 OpenPGP 加密挑战。续期按子密钥原始创建时间计算新的有效期。撤销使用 `0x28`。七种后量子算法的组合与版本限制见 [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html#section-2.1)。
 
-## 多把 E 与本地工具
+## 托管子密钥与本地工具
 
 ```sh
 arbor issue --usage e --managed --algorithm p256
@@ -157,7 +166,7 @@ arbor upload "$E2"
 arbor admin grant "$PRIMARY" "$OTHER_DEVICE" "$E1" "$E2"
 ```
 
-在另一台已注册设备上运行 `arbor download "$E1" "$E2"`。批量领取使用同一个用户口令，口令不同时分开领取。领取成功后，密钥在本机改用该设备的口令保护。用 `arbor admin grant "$PRIMARY" "$OTHER_DEVICE" "$E1" --withdraw` 阻止后续下载。已经保存的副本无法远程收回。每把新 E 都要单独授权。
+在另一台已注册设备上运行 `arbor download "$E1" "$E2"`。批量领取使用同一个用户口令，口令不同时分开领取。领取成功后，密钥在本机改用该设备的口令保护。用 `arbor admin grant "$PRIMARY" "$OTHER_DEVICE" "$E1" --withdraw` 阻止后续下载。已经保存的副本无法远程收回。每把托管子密钥都要单独授权。已导入的软件 S、A 也使用相同的 `grant` 与 `download` 命令。
 
 卡内 E 使用 `arbor issue --usage e --card "$CARD_SUB"`，需要已有 v4 OpenPGP 卡解密槽的完整指纹。卡内私钥始终由卡操作。卡内 E 不进入托管或软件导入流程。
 

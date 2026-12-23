@@ -148,21 +148,29 @@ enum Command {
         #[arg(long)]
         interactive_card: bool,
     },
-    /// Import an assigned secret subkey locally. The primary must be public.
+    /// Import a single assigned software subkey into this device only.
     ImportSub {
         sub: String,
+        #[arg(
+            long,
+            required_unless_present = "from_gpg",
+            conflicts_with = "from_gpg"
+        )]
+        file: Option<PathBuf>,
         #[arg(long)]
-        file: PathBuf,
+        from_gpg: bool,
+        #[arg(long, requires = "from_gpg")]
+        gpg_home: Option<PathBuf>,
         #[arg(long)]
         source_pass_file: Option<PathBuf>,
     },
-    /// Protect and stage a managed E, verify read-back, then activate.
+    /// Protect and stage an owned managed subkey, verify read-back, then activate.
     Upload {
         sub: String,
         #[arg(long)]
         escrow_pass_file: Option<PathBuf>,
     },
-    /// Fetch a granted E. Decryption happens only on this machine.
+    /// Fetch granted S/A/E subkeys. Decryption happens only on this machine.
     Download {
         #[arg(required = true, value_delimiter = ',')]
         subs: Vec<String>,
@@ -361,11 +369,19 @@ fn main() -> Result<()> {
         Command::ImportSub {
             sub,
             file,
+            gpg_home,
+            from_gpg: _,
             source_pass_file,
         } => {
             let sub = fingerprint(&sub)?;
+            let bundle = arbor::admin::local_subkey(
+                &client.profile.primary,
+                &sub,
+                file.as_deref(),
+                gpg_home.as_deref(),
+            )?;
             let origin = password(source_pass_file.as_deref(), "Source key passphrase: ")?;
-            client.import_existing(&sub, &fs::read(file)?, &origin)?;
+            client.import_existing(&sub, &bundle, &origin)?;
             json!({"imported":sub})
         }
         Command::Upload {
@@ -422,9 +438,26 @@ fn main() -> Result<()> {
             ..
         } => {
             let sub = fingerprint(&sub)?;
-            let secret = password(protection_file.as_deref(), "Local tool import passphrase: ")?;
+            let archive = client
+                .load()?
+                .keys
+                .iter()
+                .any(|k| k.sub == sub && k.algorithm_id == 8);
+            let secret = if archive {
+                ensure!(
+                    target == Tool::Gpg,
+                    "GnuPG hybrid keys require --target gpg"
+                );
+                ensure!(
+                    protection_file.is_none(),
+                    "the hybrid archive retains its original GnuPG protection. Omit --protection-file"
+                );
+                Password::default()
+            } else {
+                password(protection_file.as_deref(), "Local tool import passphrase: ")?
+            };
             client.install(target, &sub, &secret)?;
-            json!({"secret_imported":sub,"target":target})
+            json!({"secret_imported":sub,"target":target,"original_gpg_protection":archive})
         }
         _ => bail!("unreachable offline command"),
     };

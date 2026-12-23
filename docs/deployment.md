@@ -98,9 +98,9 @@ arbor admin import --primary "$PRIMARY" --from-gpg
 arbor admin show "$PRIMARY"
 ```
 
-已有受保护的 OpenPGP 备份时，改用 `arbor admin import --primary "$PRIMARY" --file /private/backup.pgp`。程序在本机过滤子私钥，直接通过管理通道传输。按提示输入 GnuPG 导出口令及主私钥口令。签发主机在导入和解锁时可以接触主密钥明文。导入完成后主密钥保持锁定。
+已有受保护的 OpenPGP 备份时，改用 `arbor admin import --primary "$PRIMARY" --file /private/backup.pgp`。默认在本机过滤子私钥。需要托管软件子密钥时，先用 `--managed --dry-run` 查看范围，再按[导入与合并](administration.md#导入已有主密钥)选择。按提示输入 GnuPG 导出口令及主私钥口令。签发主机在导入和解锁时可以接触主密钥明文。首次导入完成后主密钥保持锁定。重复导入只合并公开证书和新增的托管密文。
 
-如需独立的 HTTPS 凭据，可继续执行 `arbor admin pair --name desktop --server https://signer.example.ts.net:10443`。既有 SSH 默认连接保留。详细的授权与撤销步骤见[客户端管理](administration.md)。旧版脚本 `deploy/import-primary.sh` 仅供需要临时文件中转的旧环境使用。
+如需独立的 HTTPS 凭据，可继续执行 `arbor admin pair --name desktop --server https://signer.example.ts.net:10443`。既有 SSH 默认连接保留。详细的授权与撤销步骤见[客户端管理](administration.md)。`deploy/import-primary.sh` 调用 `arbor admin --ssh`，不再中转临时私钥文件。
 
 ## 注册设备与首次签发
 
@@ -132,7 +132,7 @@ arbor admin lock "$PRIMARY"
 
 ## 日常更新
 
-0.2.0 的签发器首次启动时将 SQLite 从版本 1 升级至 2，保留原有服务标识、主密钥、设备授权和审计记录。升级前做好一致备份。旧程序拒绝打开版本 2，回退需要同时恢复对应版本的数据，并核对备份后的所有变更。建议先升级服务端，再运行新版客户端的 `admin init`。
+0.3.0 的签发器首次启动将 SQLite 版本 1 或 2 升级至 3，使管理员能在设备注册前导入受保护的子私钥。升级保留服务标识、主密钥、设备、密文、授权和审计。请先做一致备份，再升级服务端和客户端。原有 SSH 与 HTTPS 配置可以继续使用。旧版签发器拒绝打开版本 3，回退时需同时恢复旧程序和相应数据，并核对备份后的所有变更。
 
 
 ```bash

@@ -27,7 +27,7 @@ pub struct Scope {
     /// Number of initial encryption slots.
     #[arg(long, default_value_t = 1)]
     e_slots: u32,
-    /// Exact managed E fingerprints the device may claim.
+    /// Exact managed S/A/E fingerprints the device may claim.
     #[arg(long, value_delimiter = ',')]
     download: Vec<String>,
 }
@@ -96,25 +96,8 @@ pub enum Operation {
     Deauthorize {
         id: String,
     },
-    /// Import an encrypted primary from a file or from local GnuPG.
-    Import {
-        #[arg(long)]
-        primary: String,
-        /// Encrypted OpenPGP backup. The client strips secret subkeys locally.
-        #[arg(
-            long,
-            required_unless_present = "from_gpg",
-            conflicts_with = "from_gpg"
-        )]
-        file: Option<PathBuf>,
-        /// Read the primary from local GnuPG (arbor admin only).
-        #[arg(long)]
-        from_gpg: bool,
-        #[arg(long, requires = "from_gpg")]
-        gpg_home: Option<PathBuf>,
-        #[arg(long)]
-        auto: bool,
-    },
+    /// Import or merge one OpenPGP certificate, optionally escrowing selected software subkeys.
+    Import(super::import::Import),
     /// Unlock one primary for up to 24 hours.
     Unlock {
         primary: String,
@@ -174,7 +157,7 @@ pub enum Operation {
         primary: String,
         device: String,
     },
-    /// Grant or withdraw an exact list of E fingerprints in one transaction.
+    /// Grant or withdraw an exact list of managed S/A/E fingerprints in one transaction.
     Grant {
         primary: String,
         device: String,
@@ -304,36 +287,7 @@ impl Operation {
                 }
                 return Ok(ticket);
             }
-            Self::Import {
-                primary,
-                file,
-                from_gpg,
-                gpg_home,
-                auto,
-            } => {
-                let expected = fp(primary)?;
-                let raw = if from_gpg {
-                    ensure!(
-                        on_client,
-                        "use arbor admin import --from-gpg on the key holder"
-                    );
-                    super::keys::from_gpg(&expected, gpg_home.as_deref())?
-                } else {
-                    super::keys::read_backup(&file.context("missing input file")?)?
-                };
-                let secret = Blob(if on_client {
-                    crate::client::primary_bundle(&raw, &expected)?
-                } else {
-                    raw.to_vec()
-                });
-                ensure!(secret.0.len() <= MAX_BODY / 2, "import too large");
-                Admin::Import {
-                    expected,
-                    secret,
-                    pass: pass()?,
-                    auto,
-                }
-            }
+            Self::Import(options) => return options.run(password_file, on_client, send),
             Self::Unlock { primary, seconds } => Admin::Unlock {
                 root: fp(primary)?,
                 pass: pass()?,

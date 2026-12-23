@@ -10,24 +10,25 @@ impl Authority {
             | Action::Download { sub } => sub,
             _ => bail!("unknown escrow operation"),
         };
-        let owner: String = self
+        let (owner, usage): (Option<String>, String) = self
             .db
             .query_row(
-                "SELECT owner
+                "SELECT owner,usage
                 FROM subjects
-                WHERE root=? AND fp=? AND custody='managed' AND usage='e' AND frozen IS NULL
+                WHERE root=? AND fp=? AND custody='managed' AND frozen IS NULL
                 AND revoked=0",
                 params![root, sub],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .context("unavailable escrow key")?;
         let (cert, _) = self.certificate(root)?;
-        pgp::verify_binding(&cert, sub, Usage::E, None)?;
+        let usage = serde_json::from_value(Value::String(usage))?;
+        pgp::verify_existing(&cert, sub, usage)?;
         match &r.action {
             Action::Stage {
                 ciphertext, base, ..
             } => {
-                ensure!(owner == *device, "only the owner may upload");
+                ensure!(owner.as_ref() == Some(device), "only the owner may upload");
                 let sk = pgp::parse_secret(ciphertext)?;
                 ensure!(
                     sk.parts_as_public() == &pgp::find(&cert, sub)?,
@@ -57,7 +58,7 @@ impl Authority {
             Action::ConfirmUpload {
                 checksum, version, ..
             } => {
-                ensure!(owner == *device, "only the owner may confirm");
+                ensure!(owner.as_ref() == Some(device), "only the owner may confirm");
                 let bytes:Vec<u8>=self.db.query_row("SELECT ciphertext FROM escrow WHERE root=? AND sub=? AND version=? AND active=0",params![root,sub,version],|row|row.get(0))?;
                 ensure!(digest(bytes) == *checksum, "wrong escrow version");
                 self.db.execute(

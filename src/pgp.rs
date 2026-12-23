@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod challenge;
+pub mod compat;
 pub mod management;
 pub type PublicSub = Key<PublicParts, SubordinateRole>;
 pub type SecretSub = Key<SecretParts, SubordinateRole>;
@@ -190,12 +191,13 @@ pub fn live(cert: &Cert) -> Result<()> {
 
 pub fn public_bytes(cert: &Cert) -> Result<Blob> {
     ensure!(!cert.is_tsk(), "secret key in public certificate");
-    Ok(Blob(cert.to_vec()?))
+    Ok(Blob(compat::ordered_public(cert)?))
 }
 
 pub fn parse_cert(b: &Blob) -> Result<Cert> {
     let cert = Cert::from_bytes(&b.0)?;
     ensure!(!cert.is_tsk(), "secret key in public certificate");
+    compat::no_opaque_secrets(&cert)?;
     Ok(cert)
 }
 
@@ -275,6 +277,7 @@ pub fn secret_packet(key: SecretSub, pass: &str) -> Result<Blob> {
 
 pub fn import(input: &[u8], pass: &str) -> Result<(Cert, Primary)> {
     let cert = Cert::from_bytes(input)?;
+    compat::no_opaque_secrets(&cert)?;
     ensure!(
         !cert.keys().subkeys().any(|k| k.key().has_secret()),
         "remove secret subkeys before primary import"
@@ -485,6 +488,56 @@ pub fn bind(
 }
 
 pub fn verify_binding(cert: &Cert, fpr: &str, usage: Usage, expiry: Option<u64>) -> Result<()> {
+    check_binding(cert, fpr, usage, expiry, true)
+}
+
+/// GnuPG authentication-only keys may not have a 0x19. Arbor's issuance
+/// path still requires it for both signing and authentication.
+pub fn verify_existing(cert: &Cert, fpr: &str, usage: Usage) -> Result<()> {
+    if find(cert, fpr).is_err() {
+        live(cert)?;
+        ensure!(usage == Usage::E, "GnuPG hybrid is encryption-only");
+        return compat::find(cert, fpr)?.usable();
+    }
+    check_binding(cert, fpr, usage, None, false)
+}
+
+pub fn existing_usage(cert: &Cert, fp: &str) -> Result<Usage> {
+    if find(cert, fp).is_err() {
+        compat::find(cert, fp)?;
+        return Ok(Usage::E);
+    }
+    let p = policy();
+    let k = cert
+        .with_policy(&p, None)?
+        .keys()
+        .subkeys()
+        .find(|k| k.key().fingerprint().to_hex() == fp)
+        .context("no valid binding")?;
+    Usage::from_flags(&k.key_flags().context("missing key flags")?)
+}
+
+pub fn test_subkey(cert: &Cert, key: &SecretSub, usage: Usage) -> Result<()> {
+    let fp = key.fingerprint().to_hex();
+    let public = find(cert, &fp)?;
+    ensure!(key.parts_as_public() == &public, "subkey material mismatch");
+    check_algorithm(&public, usage, true)?;
+    if usage == Usage::E {
+        return challenge::test_secret(key);
+    }
+    let request = crate::util::uuid()?;
+    let proof = sign_proof(cert, key, request.as_bytes())?;
+    verify_proof(cert, &public, &proof, request.as_bytes())?;
+    Ok(())
+}
+
+fn check_binding(
+    cert: &Cert,
+    fpr: &str,
+    usage: Usage,
+    expiry: Option<u64>,
+    issued: bool,
+) -> Result<()> {
     live(cert)?;
     let p = policy();
     let k = cert
@@ -508,7 +561,9 @@ pub fn verify_binding(cert: &Cert, fpr: &str, usage: Usage, expiry: Option<u64>)
     let pk = cert.primary_key().key();
     let binding = k.binding_signature();
     binding.verify_subkey_binding(pk, pk, k.key())?;
-    if usage != Usage::E {
+    if usage == Usage::S
+        || (usage == Usage::A && (issued || binding.embedded_signatures().next().is_some()))
+    {
         let mut embedded = binding.embedded_signatures();
         let back = embedded.next().context("missing reverse signature")?;
         ensure!(embedded.next().is_none(), "ambiguous reverse signature");
@@ -526,6 +581,9 @@ pub fn find(cert: &Cert, fp: &str) -> Result<PublicSub> {
 }
 
 pub fn revoked(cert: &Cert, fp: &str) -> Result<bool> {
+    if find(cert, fp).is_err() {
+        return Ok(compat::find(cert, fp)?.revoked);
+    }
     let k = cert
         .keys()
         .subkeys()

@@ -29,14 +29,22 @@ pub(super) fn read_backup(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
     bounded(fs::File::open(file).with_context(|| format!("cannot open {}", file.display()))?)
 }
 
-pub(super) fn from_gpg(primary: &str, home: Option<&Path>) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn gpg_output(home: Option<&Path>, args: &[&str]) -> Result<Zeroizing<Vec<u8>>> {
     let mut gpg = Command::new("gpg");
-    gpg.arg("--no-options");
+    gpg.args([
+        "--no-options",
+        "--batch",
+        "--no-tty",
+        "--no-auto-key-retrieve",
+        "--no-auto-key-locate",
+        "--no-auto-check-trustdb",
+    ]);
     if let Some(home) = home {
         gpg.arg("--homedir").arg(home);
     }
     let mut child = gpg
-        .args(["--output", "-", "--export-secret-keys", primary])
+        .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .context("cannot start local GnuPG")?;
@@ -47,7 +55,7 @@ pub(super) fn from_gpg(primary: &str, home: Option<&Path>) -> Result<Zeroizing<V
     let status = child.wait()?;
     ensure!(
         status.success(),
-        "GnuPG export failed; check that the primary is present and exportable"
+        "GnuPG operation failed. No partial export was accepted"
     );
     data
 }

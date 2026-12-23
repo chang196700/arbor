@@ -1,6 +1,8 @@
 //! Administrator configuration is independent of both the device and the signer.
 pub mod channel;
 mod connection;
+mod import;
+pub use import::local_subkey;
 mod keys;
 pub mod operations;
 
@@ -221,6 +223,13 @@ fn default_dir() -> Result<PathBuf> {
 
 impl Options {
     pub fn run(self, password_file: Option<&Path>) -> Result<Value> {
+        if let Command::Operation(operations::Operation::Import(options)) = &self.action
+            && options.dry_run
+        {
+            return options.run(password_file, true, |_| {
+                bail!("unexpected network request during dry run")
+            });
+        }
         let dir = match self.admin_home {
             Some(path) => path,
             None => default_dir()?,

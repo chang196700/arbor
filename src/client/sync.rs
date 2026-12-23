@@ -15,6 +15,26 @@ pub fn verify_merged(expected: &Cert, found: &Cert, strict: bool) -> Result<()> 
         !found.is_tsk() && found.fingerprint() == expected.fingerprint(),
         "wrong public certificate"
     );
+    pgp::compat::no_opaque_secrets(found)?;
+    let incoming = pgp::compat::keys(found)?;
+    for old in pgp::compat::keys(expected)? {
+        let new = incoming
+            .iter()
+            .find(|k| k.fp == old.fp)
+            .context("missing GnuPG hybrid key")?;
+        ensure!(!old.revoked || new.revoked, "lost GnuPG revocation");
+        ensure!(
+            !strict || old.revoked == new.revoked,
+            "unexpected GnuPG revocation"
+        );
+        ensure!(
+            new.binding.normalized_eq(&old.binding)
+                || (!strict
+                    && new.binding.signature_creation_time()
+                        > old.binding.signature_creation_time()),
+            "stale or conflicting GnuPG binding"
+        );
+    }
     let p = pgp::policy();
     found.with_policy(&p, None)?;
     if matches!(
@@ -176,7 +196,8 @@ impl Tool {
     fn publish(self, home: &Path, cert: &Cert) -> Result<()> {
         ensure!(!cert.is_tsk(), "refusing automatic secret import");
         let fp = cert.fingerprint().to_hex();
-        let public = cert.export_to_vec()?;
+        let mut public = pgp::compat::native(cert)?.export_to_vec()?;
+        pgp::compat::append_exports(&mut public, cert)?;
         let args: &[&str] = match self {
             Self::Gpg if self.export(home, &fp)?.is_empty() => &["--import"],
             Self::Gpg => &["--import-options", "merge-only", "--import"],
@@ -243,7 +264,7 @@ impl<T: Remote> Client<T> {
         let home = target
             .home(&self.profile)
             .context("enable that sync target first")?;
-        ensure!(!pass.is_empty(), "empty protection password");
+
         let state = self.refresh()?;
         let info = state
             .keys
@@ -256,7 +277,17 @@ impl<T: Remote> Client<T> {
             })
             .context("not an authorized software key")?;
         let cert = pgp::parse_cert(&state.certificate)?;
-        pgp::verify_binding(&cert, sub, info.usage, None)?;
+        pgp::verify_existing(&cert, sub, info.usage)?;
+        if pgp::find(&cert, sub).is_err() {
+            ensure!(target == Tool::Gpg, "this hybrid key requires GnuPG");
+            let key = pgp::compat::find(&cert, sub)?;
+            let local = Blob(fs::read(self.local_path(sub)?)?);
+            let secret = pgp::compat::open(&self.profile.primary, &key, &local, &self.password)?;
+            let bundle = pgp::compat::gpg_bundle(&cert, &key, &secret)?;
+            target.publish(home, &cert)?;
+            return import_gpg_archive(home, &bundle, sub);
+        }
+        ensure!(!pass.is_empty(), "empty protection password");
         let key = self.local_key(sub)?;
         ensure!(
             key.parts_as_public() == &pgp::find(&cert, sub)?,
@@ -264,7 +295,9 @@ impl<T: Remote> Client<T> {
         );
         target.publish(home, &cert)?;
         let encrypted = key.encrypt_secret(&crate::openpgp::crypto::Password::from(pass))?;
-        let tsk = cert.insert_packets(Packet::SecretSubkey(encrypted))?.0;
+        let tsk = pgp::compat::native(&cert)?
+            .insert_packets(Packet::SecretSubkey(encrypted))?
+            .0;
         ensure!(
             tsk.keys().secret().count() == 1 && !tsk.primary_key().key().has_secret(),
             "unexpected secret material"
@@ -281,4 +314,45 @@ impl<T: Remote> Client<T> {
         target.run(home, args, Some(&bundle))?;
         Ok(())
     }
+}
+
+// GnuPG's original hybrid packet can contain an unwrapped component. Pipe it
+// directly to the local process. Never put it in a temporary file.
+fn import_gpg_archive(home: &Path, bundle: &[u8], sub: &str) -> Result<()> {
+    let mut child = Command::new("gpg")
+        .args(["--no-options", "--batch", "--no-tty", "--homedir"])
+        .arg(home)
+        .arg("--import")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .context("missing GnuPG input")?
+        .write_all(bundle);
+    let status = child.wait()?;
+    written?;
+    ensure!(status.success(), "GnuPG hybrid import failed");
+    let metadata = Tool::Gpg.run(
+        home,
+        &[
+            "--with-colons",
+            "--with-secret",
+            "--with-subkey-fingerprint",
+            "--list-keys",
+            sub,
+        ],
+        None,
+    )?;
+    let mut software = false;
+    for line in std::str::from_utf8(&metadata)?.lines() {
+        let fields = line.split(':').collect::<Vec<_>>();
+        match fields[0] {
+            "pub" | "sub" => software = fields[0] == "sub" && fields.get(14) == Some(&"+"),
+            "fpr" if software && fields.get(9) == Some(&sub) => return Ok(()),
+            _ => {}
+        }
+    }
+    bail!("GnuPG did not retain the selected secret")
 }

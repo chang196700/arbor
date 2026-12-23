@@ -24,7 +24,9 @@ use std::{
 
 mod devices;
 mod escrow;
+mod import;
 mod issuance;
+pub use import::ManagedImport;
 mod management;
 mod recovery;
 mod remote;
@@ -82,6 +84,13 @@ pub enum Admin {
     Administrators,
     Deauthorize {
         id: String,
+    },
+    Merge {
+        expected: String,
+        bundle: Blob,
+        pass: Option<Password>,
+        auto: bool,
+        managed: Vec<ManagedImport>,
     },
     Import {
         expected: String,
@@ -220,7 +229,18 @@ impl Authority {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(3))?;
         let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 2, "newer Arbor database");
+        ensure!(version <= 3, "newer Arbor database");
+        if matches!(version, 1 | 2) {
+            db.execute_batch(include_str!("migrate_v3.sql"))?;
+            ensure!(
+                db.prepare("PRAGMA foreign_key_check")?
+                    .query([])?
+                    .next()?
+                    .is_none(),
+                "database reference check failed"
+            );
+            db.execute_batch("COMMIT; PRAGMA foreign_keys=ON;")?;
+        }
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute(
             "INSERT OR IGNORE INTO server(singleton,service) VALUES (1,?)",
@@ -348,6 +368,7 @@ impl Authority {
         self.root_ready(root)?;
         ensure!(seconds <= 86400, "unlock interval too long");
         let (cert, _) = self.certificate(root)?;
+        pgp::live(&cert)?;
         let raw = fs::read(self.home.join("keys").join(fingerprint(root)?))?;
         let Packet::SecretKey(sk) = Packet::from_bytes(&raw)? else {
             bail!("invalid primary file")
@@ -400,28 +421,14 @@ impl Authority {
                 secret,
                 pass,
                 auto,
-            } => {
-                self.check_enabled()?;
-                self.finish_removals()?;
-                let (cert, protected) = pgp::import(&secret.0, &pass)?;
-                let fp = cert.fingerprint().to_hex();
-                ensure!(fingerprint(&expected)? == fp, "wrong primary");
-                let path = self.home.join("keys").join(&fp);
-                let tx = self.db.unchecked_transaction()?;
-                let public = pgp::public_bytes(&cert)?;
-                ensure!(public.0.len() <= MAX_BODY / 2, "certificate too large");
-                self.db
-                    .execute(
-                        "INSERT INTO roots(fp,cert,auto) VALUES(?,?,?)",
-                        params![fp, public.0, auto],
-                    )
-                    .context("primary already imported")?;
-                ensure!(!path.exists(), "key file already exists");
-                write_atomic(&path, &Packet::SecretKey(protected).to_vec()?, false)?;
-                self.audit(&fp, None, None, "import")?;
-                tx.commit()?;
-                Ok(json!({"primary":fp,"revision":1,"unlocked":false}))
-            }
+            } => self.import_bundle(&expected, secret, Some(pass), auto, Vec::new()),
+            Admin::Merge {
+                expected,
+                bundle,
+                pass,
+                auto,
+                managed,
+            } => self.import_bundle(&expected, bundle, pass, auto, managed),
             Admin::Unlock {
                 root,
                 pass,

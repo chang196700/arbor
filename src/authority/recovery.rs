@@ -72,7 +72,7 @@ impl Authority {
             known.fingerprint() == current.fingerprint(),
             "wrong recovery primary"
         );
-        let merged = current.clone().merge_public(known.clone())?;
+        let merged = pgp::compat::merge_public(&current, &known)?;
         crate::client::sync::verify_merged(&current, &merged, false)?;
         crate::client::sync::verify_merged(&known, &merged, false)?;
         ensure!(
@@ -84,20 +84,7 @@ impl Authority {
         self.db
             .execute("UPDATE roots SET rev=? WHERE fp=?", params![revision, root])?;
         let new = self.commit_cert(root, &merged, revision)?;
-        for k in merged.keys().subkeys() {
-            let sub = k.key().fingerprint().to_hex();
-            if pgp::revoked(&merged, &sub)? {
-                self.abort_rotation(root, &sub)?;
-                self.db.execute(
-                    "UPDATE subjects SET frozen='revocation',revoked=1 WHERE root=? AND fp=?",
-                    params![root, sub],
-                )?;
-                self.db.execute(
-                    "DELETE FROM pending_revocations WHERE root=? AND sub=?",
-                    params![root, sub],
-                )?;
-            }
-        }
+        self.apply_revocations(root, &merged)?;
         self.audit(root, None, None, "reconcile")?;
         tx.commit()?;
         Ok(json!({"primary":root,"revision":new,"unlocked":false}))
@@ -122,11 +109,17 @@ impl Authority {
             "restored ciphertext does not match trusted record"
         );
         let (cert, _) = self.certificate(root)?;
-        pgp::verify_binding(&cert, sub, Usage::E, None)?;
-        ensure!(
-            pgp::parse_secret(&Blob(blob))?.parts_as_public() == &pgp::find(&cert, sub)?,
-            "wrong escrow key"
-        );
+        let usage: String = self.db.query_row(
+            "SELECT usage FROM subjects WHERE root=? AND fp=?",
+            params![root, sub],
+            |r| r.get(0),
+        )?;
+        import::check_cipher(
+            &cert,
+            sub,
+            serde_json::from_value(Value::String(usage))?,
+            &Blob(blob),
+        )?;
         self.db.execute(
             "DELETE FROM review_escrow WHERE root=? AND sub=?",
             params![root, sub],
