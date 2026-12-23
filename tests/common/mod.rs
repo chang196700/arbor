@@ -47,6 +47,7 @@ pub fn device<'a>(auth: &'a Authority, path: &Path, root: &str) -> Result<Client
         primary: root.into(),
         service: auth.service().into(),
         endpoint: "unix:///test".into(),
+        connect_ip: None,
         ca_file: None,
         gpg_home: None,
         sq_home: None,

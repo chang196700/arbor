@@ -34,6 +34,8 @@ pub struct Profile {
     pub primary: String,
     pub service: String,
     pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_ip: Option<std::net::IpAddr>,
     pub ca_file: Option<PathBuf>,
     pub gpg_home: Option<PathBuf>,
     pub sq_home: Option<PathBuf>,

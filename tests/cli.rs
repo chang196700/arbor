@@ -131,6 +131,15 @@ fn update_does_not_allocate_a_profile_or_require_a_signer() -> Result<()> {
 
 #[test]
 fn cli_https() -> Result<()> {
+    run_https(false)
+}
+
+#[test]
+fn direct_ip_preserves_https_hostname() -> Result<()> {
+    run_https(true)
+}
+
+fn run_https(direct: bool) -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("arbor-cli")
         .tempdir_in("/tmp")?;
@@ -176,8 +185,12 @@ fn cli_https() -> Result<()> {
         ],
     )?;
     wait_for(|| TcpStream::connect(addr).is_ok())?;
-    let url = format!("https://{addr}");
-    let init = device(&[
+    let url = if direct {
+        format!("https://signer.example.test:{}", addr.port())
+    } else {
+        format!("https://{addr}")
+    };
+    let mut init_args = vec![
         "init",
         "--primary",
         &fp,
@@ -187,7 +200,11 @@ fn cli_https() -> Result<()> {
         service,
         "--ca-file",
         "ca.pem",
-    ])?;
+    ];
+    if direct {
+        init_args.extend(["--connect-ip", "127.0.0.1"]);
+    }
+    let init = device(&init_args)?;
     let id = init["device"].as_str().unwrap();
     admin(&[
         "invite",
@@ -204,6 +221,20 @@ fn cli_https() -> Result<()> {
     ])?;
     let enrolled = device(&["enroll", "--invitation-file", "invite"])?;
     assert_eq!(enrolled["status"], "active");
+    if direct {
+        let path = dir.join("device/profile.json");
+        let profile = fs::read_to_string(&path)?;
+        write_atomic(
+            &path,
+            profile
+                .replace("signer.example.test", "wrong.example.test")
+                .as_bytes(),
+            false,
+        )?;
+        assert!(device(&["status"]).is_err());
+        write_atomic(&path, profile.as_bytes(), false)?;
+        assert_eq!(device(&["status"])?["status"], "active");
+    }
     let issued = device(&["issue", "--usage", "s"])?;
     let sub = issued["sub"].as_str().unwrap();
     std::thread::sleep(Duration::from_millis(1050));

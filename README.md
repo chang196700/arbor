@@ -4,11 +4,11 @@ Arbor 用已有 OpenPGP 主密钥给设备签发子密钥。设备保留专用�
 
 本仓库提供 Rust 实现、设备端 `arbor`、服务端 `arbord` 和可重复运行的测试。使用真实身份前，请先用测试密钥验证部署、备份和恢复。离线保存原始主密钥和撤销凭据。
 
-[下载发行版](https://github.com/chang196700/arbor/releases/latest) · [运行与恢复](docs/operations.md) · [测试与限制](docs/validation.md)
+[下载发行版](https://github.com/chang196700/arbor/releases/latest) · [系统架构](docs/architecture.md) · [部署、导入与更新](docs/deployment.md) · [运行与恢复](docs/operations.md) · [测试与限制](docs/validation.md)
 
 ## 安装与更新
 
-GitHub Actions 为 macOS 和 GNU/Linux 的 x86_64、ARM64 发布独立可执行文件。首次安装请选择平台并校验文件。后续可匿名运行以下命令。
+GitHub Actions 为 macOS 和 GNU/Linux 的 x86_64、ARM64 发布独立可执行文件。首次安装请按[部署指南](docs/deployment.md)选择平台并校验文件。后续可匿名运行以下命令。
 
 ```sh
 arbor update --check

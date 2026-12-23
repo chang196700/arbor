@@ -1,6 +1,6 @@
 # Arbor 运行与恢复
 
-[返回快速上手](../README.md) · [验收记录](validation.md)
+[返回快速上手](../README.md) · [系统架构](architecture.md) · [安装、远程导入与升级](deployment.md) · [验收记录](validation.md)
 
 下文的指纹参数均为完整十六进制指纹。`PRIMARY`、`DEVICE`、`SUB`、`ID` 分别取自产生该对象的命令输出。时间长度以秒为单位，JSON 中的到期时间是 Unix 时间戳。示例中的域名、目录和指纹变量应替换成部署值。
 

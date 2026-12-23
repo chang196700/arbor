@@ -81,6 +81,10 @@ impl Endpoint {
     pub fn for_profile(profile: &Profile) -> Result<Self> {
         if let Some(path) = profile.endpoint.strip_prefix("unix://") {
             ensure!(
+                profile.connect_ip.is_none(),
+                "--connect-ip requires an HTTPS hostname"
+            );
+            ensure!(
                 Path::new(path).is_absolute() && profile.ca_file.is_none(),
                 "expected unix:///absolute/path"
             );
@@ -92,6 +96,14 @@ impl Endpoint {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(60));
+            if let Some(ip) = profile.connect_ip {
+                let host = url
+                    .domain()
+                    .context("--connect-ip requires an HTTPS hostname")?;
+                // Only override the dial address. The original hostname still
+                // determines SNI, the HTTP Host header and certificate checks.
+                client = client.no_proxy().resolve(host, (ip, 0).into());
+            }
             if let Some(ca) = &profile.ca_file {
                 client =
                     client.add_root_certificate(reqwest::Certificate::from_pem(&fs::read(ca)?)?);

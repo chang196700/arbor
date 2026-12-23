@@ -99,6 +99,9 @@ enum Command {
     Init {
         #[arg(long)]
         server: String,
+        /// Connect directly to this IP, keeping the HTTPS hostname for TLS verification.
+        #[arg(long)]
+        connect_ip: Option<std::net::IpAddr>,
         #[arg(long)]
         service: String,
         #[arg(long)]
@@ -246,6 +249,7 @@ fn main() -> Result<()> {
         .context("this device profile is already in use")?;
     if let Command::Init {
         server,
+        connect_ip,
         service,
         primary,
         ca_file,
@@ -253,6 +257,7 @@ fn main() -> Result<()> {
     {
         let profile = Profile {
             endpoint: server,
+            connect_ip,
             service,
             primary: fingerprint(&primary)?,
             ca_file: ca_file.map(fs::canonicalize).transpose()?,

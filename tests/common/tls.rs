@@ -59,6 +59,7 @@ pub fn certificates(path: &Path) -> Result<()> {
     leaf.append_extension(
         SubjectAlternativeName::new()
             .dns("localhost")
+            .dns("signer.example.test")
             .dns("openpgpkey.example.org")
             .ip("127.0.0.1")
             .build(&leaf.x509v3_context(Some(&ca), None))?,
