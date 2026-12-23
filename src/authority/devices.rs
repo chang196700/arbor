@@ -473,7 +473,24 @@ impl Authority {
 
     fn show(&self, root: &str) -> Result<Value> {
         let (cert, revision) = self.certificate(root)?;
+        let (label, deleted_at): (String, Option<u64>) = self
+            .db
+            .query_row(
+                "SELECT label,deleted_at FROM root_metadata WHERE root=?",
+                [root],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let expiry = cert
+            .with_policy(&pgp::policy(), None)
+            .ok()
+            .and_then(|v| v.primary_key().key_expiration_time())
+            .map(pgp::timestamp)
+            .transpose()?;
         let mut result = json!({"primary":root,"revision":revision,"version":cert.primary_key().key().version(),
+            "label":label,"deleted_at":deleted_at,"primary_expires":expiry,
+            "revoked_uids":cert.userids().filter(|u|matches!(u.revocation_status(&pgp::policy(), None), crate::openpgp::types::RevocationStatus::Revoked(_))).map(|u|u.userid().to_string()).collect::<Vec<_>>(),
             "uids":cert.userids().map(|u|u.userid().to_string()).collect::<Vec<_>>(),
             "subkeys":cert.keys().subkeys().map(|k|json!({"fingerprint":k.key().fingerprint().to_hex(),"algorithm":pgp::describe(k.key()),"algorithm_id":u8::from(k.key().pk_algo())})).collect::<Vec<_>>()});
         for (table, cols) in [

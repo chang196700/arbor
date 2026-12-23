@@ -1,6 +1,6 @@
 # 安装、远程导入与更新
 
-[使用说明](../README.md) · [系统架构](architecture.md) · [运行与恢复](operations.md) · [发行版](https://github.com/chang196700/arbor/releases/latest)
+[使用说明](../README.md) · [客户端管理](administration.md) · [系统架构](architecture.md) · [运行与恢复](operations.md) · [发行版](https://github.com/chang196700/arbor/releases/latest)
 
 ## 首次安装
 
@@ -16,7 +16,7 @@
 ```bash
 set -e
 repo=chang196700/arbor
-tag=v0.1.1
+tag=v0.2.0
 target=aarch64-apple-darwin
 program=arbor
 asset="$program-$target"
@@ -89,23 +89,26 @@ tailscale serve status
 在持有主私钥的可信机器上操作。先离线备份主密钥和撤销凭据，并核对 SSH 主机指纹。主私钥需要可以导出、具备认证能力且受口令保护。离线主钥占位符和智能卡私钥引用无法用于文件签发器。选择 `sec` 下的完整主指纹，v4 为 40 个十六进制字符，v6 为 64 个。
 
 ```bash
-gpg --list-secret-keys --with-fingerprint
 HOST=root@signer.example.org
+arbor admin init --ssh "$HOST"
+arbor admin info
+gpg --list-secret-keys --with-fingerprint
 PRIMARY='完整主指纹'
-./deploy/import-primary.sh "$HOST" "$PRIMARY"
+arbor admin import --primary "$PRIMARY" --from-gpg
+arbor admin show "$PRIMARY"
 ```
 
-已有受保护的 OpenPGP 备份文件时，改用 `./deploy/import-primary.sh "$HOST" "$PRIMARY" /private/backup.pgp`。脚本会在本机过滤子私钥，只把加密主私钥和公开证书经 SSH 传到远端 `/run` 下的临时文件。主机需已加入 SSH 已知主机列表。若使用自定义路径，`ARBOR_BIN` 指定本机可执行文件，`ARBOR_REMOTE_HOME` 指定远端签发目录。
+已有受保护的 OpenPGP 备份时，改用 `arbor admin import --primary "$PRIMARY" --file /private/backup.pgp`。程序在本机过滤子私钥，直接通过管理通道传输。按提示输入 GnuPG 导出口令及主私钥口令。签发主机在导入和解锁时可以接触主密钥明文。导入完成后主密钥保持锁定。
 
-按提示输入导出口令及远端验证所需的主私钥口令。远端签发主机在导入和解锁时可以接触主密钥明文。导入后仍处于锁定状态。脚本会清理临时文件，SSH 中断时请核查残留提示。无需向管理员命令传递明文口令参数。
+如需独立的 HTTPS 凭据，可继续执行 `arbor admin pair --name desktop --server https://signer.example.ts.net:10443`。既有 SSH 默认连接保留。详细的授权与撤销步骤见[客户端管理](administration.md)。旧版脚本 `deploy/import-primary.sh` 仅供需要临时文件中转的旧环境使用。
 
 ## 注册设备与首次签发
 
-在每台设备上选用独立的持久目录。`arbor init` 会要求设置设备口令。`SERVICE` 通过已验证的 SSH 连接获取。下例由同一操作者管理主机和设备，可在两端分开执行。
+在每台设备上选用独立的持久目录。`arbor init` 会要求设置设备口令。`SERVICE` 从已配对的管理配置获取。下例由同一操作者管理主机和设备，可在两端分开执行。
 
 ```bash
 SERVER='https://signer.example.ts.net:10443'
-SERVICE=$(ssh "$HOST" 'arbord --home /var/lib/arbor info' | jq -er .service)
+SERVICE=$(arbor admin config | jq -er .service)
 export ARBOR_HOME="$HOME/.local/share/arbor/$PRIMARY"
 arbor init --primary "$PRIMARY" --service "$SERVICE" --server "$SERVER"
 arbor enroll
@@ -117,17 +120,20 @@ arbor enroll
 
 ```bash
 DEVICE='设备身份指纹'
-ssh "$HOST" "arbord --home /var/lib/arbor approve $PRIMARY $DEVICE --issue s,a,e --e-slots 3 --managed"
-ssh -t "$HOST" "arbord --home /var/lib/arbor unlock $PRIMARY --seconds 900"
+arbor admin approve "$PRIMARY" "$DEVICE" --issue s,a,e --e-slots 3 --managed
+arbor admin unlock "$PRIMARY" --seconds 900
 arbor status
 arbor issue --usage s
 arbor status
-ssh "$HOST" "arbord --home /var/lib/arbor lock $PRIMARY"
+arbor admin lock "$PRIMARY"
 ```
 
 确认签发结果为 `verified`。`$ARBOR_HOME/certificate.pgp` 可供验证。以后运行 `arbor tick` 刷新证书并检查续期。手动模式必须在签发或续期时解锁。托管领取、外部发布和自动解锁需要分别配置，见[运行与恢复](operations.md)。
 
 ## 日常更新
+
+0.2.0 的签发器首次启动时将 SQLite 从版本 1 升级至 2，保留原有服务标识、主密钥、设备授权和审计记录。升级前做好一致备份。旧程序拒绝打开版本 2，回退需要同时恢复对应版本的数据，并核对备份后的所有变更。建议先升级服务端，再运行新版客户端的 `admin init`。
+
 
 ```bash
 arbor update --check

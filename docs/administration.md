@@ -1,0 +1,117 @@
+# 从客户端管理 Arbor
+
+[快速上手](../README.md) · [部署与升级](deployment.md) · [系统架构](architecture.md) · [运行与恢复](operations.md)
+
+在可信电脑上运行 `arbor admin` 即可管理签发器中的多把主密钥。无需注册成业务设备，也不必把主密钥备份复制到服务器。管理员可以签发授权、编辑公开证书、停用身份和永久删除数据，请只向可信人员授予权限。
+
+## 连接一次，后续直接使用
+
+### SSH
+
+先通过可信渠道核对 SSH 主机密钥。标准部署使用 `/usr/local/bin/arbord` 和 `/var/lib/arbor`。指定一个有权访问 `admin.sock` 的 SSH 账户或本机 SSH 别名。
+
+```sh
+arbor admin init --ssh root@signer.example.org
+arbor admin config
+arbor admin info
+```
+
+初始化会连接服务器并固定 `service`。已有可信服务标识时可增加 `--service "$SERVICE"`。自定义签发目录可在初始化时加 `--server-home /srv/arbor`。SSH 非标准端口、身份文件和跳板机可配置在 `~/.ssh/config`。一次性连接用 `arbor admin --ssh signer info`，不会修改已保存的连接。
+
+### 将同一台电脑配对到 HTTPS
+
+```sh
+SERVER=https://signer.example.ts.net:10443
+arbor admin --via ssh pair --name laptop --server "$SERVER"
+arbor admin --via https info
+arbor admin administrators
+```
+
+首次配对在本机生成独立的 `credential.key`，通过 SSH 登记公钥并校验 HTTPS 连接。配对成功后 HTTPS 可独立工作。既有 SSH 默认连接保持不变。遇到 DNS 或代理干扰时可给 `pair` 增加 `--connect-ip 100.64.0.1`，替换为实际的内网地址。TLS 始终验证 `--server` 中的域名。自建 CA 用 `--ca-file /path/to/ca.pem`。
+
+```sh
+arbor admin use https
+arbor admin info
+arbor admin use ssh
+```
+
+`use` 验证连接后保存默认方式。`--via` 只覆盖本次操作。连接失败时会报错，不会自动切换。管理员名单中的 `id` 对应 `arbor admin config` 中的 `https.id`。丢失设备时，立即在可信终端执行 `arbor admin --via ssh deauthorize "$ID"`。该操作撤销 HTTPS 权限，SSH 账户和密钥需单独处理。
+
+### 授权另一台只有 HTTPS 的电脑
+
+1. 新电脑执行 `arbor admin keygen`，把输出的 `public_key` 交给管理员。私钥留在新电脑。
+2. 管理员独立核对公钥及接收人，执行 `arbor admin --via ssh authorize --name workstation --public-key "$PUBLIC" --out ticket.json`。
+3. 通过可信渠道传输票据和服务标识。新电脑执行 `arbor admin init --ticket ticket.json --server "$SERVER" --service "$SERVICE"`，再用 `arbor admin info` 验证。票据内有签发器公钥，需防止被替换。只有持有匹配私钥的客户端能使用它。
+
+HTTPS 管理员有该签发器内所有主密钥的日常管理权，包括删除和永久删除。管理员登记、取消授权以及灾难恢复仅允许 SSH 或本机管理套接字。HTTPS 要求时钟偏差不超过 90 秒。进入灾难恢复模式会撤销所有 HTTPS 授权，复核完成后重新配对。
+
+### 本机管理和配置目录
+
+本机签发器可用 `arbor admin init --socket /absolute/path/to/admin.sock`。管理配置默认保存在 `$XDG_CONFIG_HOME/arbor/admin`，未设置时使用 `~/.config/arbor/admin`。每个目录绑定一个服务，切换服务用 `--admin-home` 或 `ARBOR_ADMIN_HOME`。设备用的 `--home` 和 `ARBOR_HOME` 独立生效。
+
+目录权限为 `0700`，`config.json` 与 `credential.key` 为 `0600`。凭据文件本身没有额外的解锁口令。保护好电脑账户、磁盘与备份，勿提交或发送此文件。配置查询不会显示私钥。
+
+## 导入已有主密钥
+
+先离线备份主密钥和撤销凭据。使用 `sec` 下面的完整主指纹，去掉空格。v4 为 40 位十六进制，v6 为 64 位。输入文件必须包含可导出、可认证、受口令保护的主私钥。离线占位符和仅存于卡内的主私钥无法用于文件签发器。
+
+```sh
+gpg --list-secret-keys --with-fingerprint
+PRIMARY='完整主指纹'
+arbor admin import --primary "$PRIMARY" --from-gpg
+arbor admin show "$PRIMARY"
+```
+
+如需指定 GnuPG 密钥库，加 `--gpg-home /private/gnupg`。使用现有备份时，将上面的导入命令换为 `arbor admin import --primary "$PRIMARY" --file /private/backup.pgp`。两种方式都会在本机验证主指纹并剔除子私钥。原文件和本机密钥库保持不变。客户端读取上限为 16 MiB，过滤后的导入包最多 4 MiB。
+
+GnuPG 可能先提示输入导出口令。Arbor 会另行询问主密钥口令，签发器用它解密、试签并重新保护主密钥。**签发主机必须可信**。导入后默认锁定。相同主指纹无法重复导入以覆盖已有记录。若回执丢失，先查 `arbor admin info`。
+
+## 新建主密钥
+
+```sh
+arbor admin create --uid 'Example <me@example.org>' --key-version 6 --algorithm 25519
+```
+
+客户端要求输入两次新口令，在本机生成仅用于认证的主密钥。默认 v4、`25519`、无到期日，可多次传入 `--uid`。可选 `p256`。v6 还支持 `mldsa65`、`mldsa87`、`slhdsa128s`、`slhdsa128f`、`slhdsa256s`，先确认收件人软件兼容。`--expires-in` 指定有效秒数。设备的 S、A、E 待注册后分别签发。
+
+客户端**先保存本机备份，再导入签发器**。默认路径为管理目录下的 `backups/<主指纹>/`，可用 `--backup-dir /private/archive` 指定父目录。输出中的 `primary` 是完整主指纹，`backup` 是实际目录。请将三个文件离线妥善保存。
+
+| 文件 | 内容 |
+| --- | --- |
+| `primary.pgp` | 受新口令保护的主私钥和初始证书。导入中断时可作为 `--file` 的输入。 |
+| `public.pgp` | 初始公开证书。后续以 `admin export` 取得更新。 |
+| `revocation.sig` | 可撤销整个主密钥的 OpenPGP 签名包。未经决定撤销前应保密。 |
+
+## 编辑与签发授权
+
+```sh
+arbor admin list
+arbor admin edit "$PRIMARY" --label work --window 1209600 --self-rotate false
+arbor admin unlock "$PRIMARY" --seconds 900
+arbor admin edit "$PRIMARY" --add-uid 'Example <other@example.org>'
+arbor admin show "$PRIMARY"
+arbor admin export "$PRIMARY" --out current.pgp
+arbor admin audit "$PRIMARY"
+arbor admin lock "$PRIMARY"
+```
+
+- `edit` 只修改指定字段。`--label` 是内部标签。`--lifetime`、`--window`、`--auto true|false` 和 `--self-rotate true|false` 调整签发策略。自动解锁还要求服务主机预置独立凭据。`--auto false` 会立即锁定。
+- 新增 UID、用 `--revoke-uid` 撤销完整 UID、用 `--expires-in` 修改主密钥剩余有效秒数都需要先解锁。`0` 取消到期日。撤销 UID 会留下签名记录，不能删除最后一个有效 UID。发布清单按目标单独维护。策略或签名变更会使未使用邀请和未签发的审批失效。
+- 邀请、票据和导出文件都写入运行命令的电脑，拒绝覆盖已有文件。`audit` 返回最近 500 条相关记录，HTTPS 管理变更带有 `administrator` 凭据编号。SSH 和本机调用按操作系统账户管理。
+
+```sh
+arbor admin invite "$PRIMARY" --device "$DEVICE" --issue s,a,e --managed --e-slots 3 --out invite
+arbor enroll --invitation-file invite
+```
+
+第一条由管理员执行，第二条由持有邀请的设备在初始化后执行。也可先 `arbor enroll` 再 `arbor admin approve`。用 `admin grant` 分配托管 E 领取权限，`admin decide` 审批换钥，`admin revoke` 撤销指定子密钥，`admin target` 配置 WKD 和 HKPS。完整操作见[运行与恢复](operations.md)。
+
+## 停用、恢复与永久删除
+
+| 操作 | 影响 |
+| --- | --- |
+| `arbor admin delete "$PRIMARY"` | 立即锁定、关闭自动解锁、停止设备访问和发布，取消邀请与在途申请，安排清理自建 WKD 文件。保留密钥、证书、设备、托管密文、授权和审计。 |
+| `arbor admin restore "$PRIMARY"` | 恢复原有设备与领取授权。主密钥保持锁定。自动解锁和发布目标需要显式重设。已中断的换钥需核对新旧子密钥。 |
+| `arbor admin purge "$PRIMARY" --confirm "$PRIMARY"` | 只接受已停用的主密钥，要求重复完整主指纹，并等待 WKD 清理完成。永久移除服务中的主私钥文件、证书、设备关系、授权、托管密文和历史。保留删除事件及短期防重放记录。 |
+
+`list` 和 `show` 中的 `deleted_at` 标识停用时间。停用与清除都不会生成 OpenPGP 撤销签名，也无法收回已经发布或下载的副本。永久清除不等同于磁盘安全擦除。离线备份、设备副本、系统解锁凭据需另外管理。丢失或泄露密钥时，先按[故障恢复流程](operations.md#备份与还原)处理撤销和通知。

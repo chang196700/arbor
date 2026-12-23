@@ -1,10 +1,10 @@
 # Arbor
 
-Arbor 用已有 OpenPGP 主密钥给设备签发子密钥。设备保留专用私钥，服务端用主密钥签发标准绑定、更新期限和撤销子密钥。需要跨设备解密时，用户可单独选择软件 E 子密钥，在本地用独立口令保护后再上传密文。
+Arbor 用已有或新建的 OpenPGP 主密钥给设备签发子密钥。设备保留专用私钥，服务端用主密钥签发标准绑定、更新期限和撤销子密钥。需要跨设备解密时，用户可单独选择软件 E 子密钥，在本地用独立口令保护后再上传密文。
 
-本仓库提供 Rust 实现、设备端 `arbor`、服务端 `arbord` 和可重复运行的测试。使用真实身份前，请先用测试密钥验证部署、备份和恢复。离线保存原始主密钥和撤销凭据。
+本仓库提供 Rust 实现、设备与管理客户端 `arbor`、服务端 `arbord` 和可重复运行的测试。使用真实身份前，请先用测试密钥验证部署、备份和恢复。离线保存原始主密钥和撤销凭据。
 
-[下载发行版](https://github.com/chang196700/arbor/releases/latest) · [系统架构](docs/architecture.md) · [部署、导入与更新](docs/deployment.md) · [运行与恢复](docs/operations.md) · [测试与限制](docs/validation.md)
+[下载发行版](https://github.com/chang196700/arbor/releases/latest) · [客户端管理](docs/administration.md) · [系统架构](docs/architecture.md) · [部署、导入与更新](docs/deployment.md) · [运行与恢复](docs/operations.md) · [测试与限制](docs/validation.md)
 
 ## 安装与更新
 
@@ -18,6 +18,24 @@ sudo /usr/local/bin/arbord update --restart
 ```
 
 最后一条适用于仓库提供的 systemd 部署，安装新版后会重启签发器和网关。手动解锁的主密钥会重新锁定。
+
+## 从本机管理远程签发器
+
+安装 0.2.0 或更高版本的客户端与服务端后，在已核对 SSH 主机密钥的电脑上执行以下命令。SSH 账户需要能访问签发器的管理套接字。
+
+```sh
+arbor admin init --ssh root@signer.example.org
+arbor admin info
+gpg --list-secret-keys --with-fingerprint
+PRIMARY='完整主指纹'
+arbor admin import --primary "$PRIMARY" --from-gpg
+arbor admin edit "$PRIMARY" --label work
+arbor admin show "$PRIMARY"
+```
+
+`init` 保存连接与服务标识。标准部署无需指定远程目录。`import` 在本机剔除所有子私钥，受保护的主私钥和公开证书发送至可信签发器，签发器会使用口令解密验证。也可以用 `arbor admin create --uid 'Example <me@example.org>'` 在本机新建主密钥，先保存备份与撤销凭据，再导入。
+
+[客户端管理指南](docs/administration.md)介绍独立 HTTPS 凭据、设备授权、证书编辑和删除恢复。管理端可以同时配置 SSH 与 HTTPS，单次选择用 `arbor admin --via https info`。
 
 ## 构建
 
@@ -46,27 +64,28 @@ export ARBORD_HOME="$PWD/.arbor/server"
 target/release/arbord run
 ```
 
-### 2. 分离和导入主密钥
+### 2. 导入主密钥
 
-在终端二设置环境变量。将示例值替换为自己的完整指纹及文件名。`prepare-primary` 在原持有端执行，迁移包只保留主私钥和公开证书。远程部署时，仅向签发主机安全传递这份受保护的迁移包。原始备份留在可信环境。
+在终端二配置本机管理套接字。示例用独立管理目录，避免改变已经配好的远程连接。将示例值替换为测试主指纹和备份路径。
 
 ```sh
 umask 077
 export PATH="$PWD/target/release:$PATH"
 export ARBORD_HOME="$PWD/.arbor/server"
+export ARBOR_ADMIN_HOME="$PWD/.arbor/test-admin"
 export ARBOR_HOME="$PWD/.arbor/laptop"
+arbor admin init --socket "$ARBORD_HOME/admin.sock"
 PRIMARY='完整的主密钥指纹'
-arbor prepare-primary --primary "$PRIMARY" --file /path/to/test-secret.pgp --out .arbor/primary.pgp
-arbord import --primary "$PRIMARY" --file .arbor/primary.pgp
-arbord unlock "$PRIMARY" --seconds 900
-arbord info
+arbor admin import --primary "$PRIMARY" --file /path/to/test-secret.pgp
+arbor admin unlock "$PRIMARY" --seconds 900
+arbor admin info
 ```
 
 导入时验证口令、主指纹和试签结果，成功后保持锁定。`unlock` 只解锁指定主密钥。默认签发期限 90 天，最后 14 天可自动续期，均受主密钥到期时间限制。通过第二次 `import` 添加其他主密钥，各自维护策略和证书版本。
 
 ### 3. 注册设备
 
-把 `arbord info` 输出里的 `service` 填入下方。设备身份、业务子密钥和缓存保存在 `ARBOR_HOME` 中。每个服务、主指纹和设备组合使用独立的目录。
+把 `arbor admin info` 输出里的 `service` 填入下方。设备身份、业务子密钥和缓存保存在 `ARBOR_HOME` 中。每个服务、主指纹和设备组合使用独立的目录。
 
 ```sh
 SERVICE='签发器的服务标识'
@@ -79,14 +98,14 @@ arbor init --server "unix://$ARBORD_HOME/device.sock" --service "$SERVICE" --pri
 
 ```sh
 DEVICE='设备身份指纹'
-arbord invite "$PRIMARY" --device "$DEVICE" --issue s,a,e --managed --e-slots 3 --out .arbor/invite
+arbor admin invite "$PRIMARY" --device "$DEVICE" --issue s,a,e --managed --e-slots 3 --out .arbor/invite
 arbor enroll --invitation-file .arbor/invite
 ```
 
-**先申请，后审批**。设备执行 `arbor enroll`。管理员用 `arbord show "$PRIMARY"` 查看待审批记录，核对指纹后执行下列命令。设备随后运行 `arbor status`。注册回执丢失时也先查询状态。
+**先申请，后审批**。设备执行 `arbor enroll`。管理员用 `arbor admin show "$PRIMARY"` 查看待审批记录，核对指纹后执行下列命令。设备随后运行 `arbor status`。注册回执丢失时也先查询状态。
 
 ```sh
-arbord approve "$PRIMARY" "$DEVICE" --issue s,a,e --managed --e-slots 3
+arbor admin approve "$PRIMARY" "$DEVICE" --issue s,a,e --managed --e-slots 3
 arbor status
 ```
 
@@ -107,8 +126,8 @@ arbor tick
 若操作中断，使用 `arbor pending` 找到原请求编号，再用 `arbor resume "$ID"` 继续。需要撤销时，管理员指定完整子指纹和原因。
 
 ```sh
-arbord revoke "$PRIMARY" "$SUB" --reason compromised
-arbord show "$PRIMARY"
+arbor admin revoke "$PRIMARY" "$SUB" --reason compromised
+arbor admin show "$PRIMARY"
 arbor status
 ```
 
@@ -135,10 +154,10 @@ arbor issue --usage e --managed --algorithm p256
 arbor issue --usage e --managed --algorithm mlkem768
 arbor upload "$E1"
 arbor upload "$E2"
-arbord grant "$PRIMARY" "$OTHER_DEVICE" "$E1" "$E2"
+arbor admin grant "$PRIMARY" "$OTHER_DEVICE" "$E1" "$E2"
 ```
 
-在另一台已注册设备上运行 `arbor download "$E1" "$E2"`。批量领取使用同一个用户口令，口令不同时分开领取。领取成功后，密钥在本机改用该设备的口令保护。用 `arbord grant "$PRIMARY" "$OTHER_DEVICE" "$E1" --withdraw` 阻止后续下载。已经保存的副本无法远程收回。每把新 E 都要单独授权。
+在另一台已注册设备上运行 `arbor download "$E1" "$E2"`。批量领取使用同一个用户口令，口令不同时分开领取。领取成功后，密钥在本机改用该设备的口令保护。用 `arbor admin grant "$PRIMARY" "$OTHER_DEVICE" "$E1" --withdraw` 阻止后续下载。已经保存的副本无法远程收回。每把新 E 都要单独授权。
 
 卡内 E 使用 `arbor issue --usage e --card "$CARD_SUB"`，需要已有 v4 OpenPGP 卡解密槽的完整指纹。卡内私钥始终由卡操作。卡内 E 不进入托管或软件导入流程。
 

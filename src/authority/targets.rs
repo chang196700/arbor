@@ -94,17 +94,25 @@ impl Authority {
 
     pub fn job(&self, id: JobId) -> Result<Job> {
         self.check_enabled()?;
-        let (raw, submitted): (String, bool) = self
+        let (raw, submitted, withdrawing): (String, bool, bool) = self
             .db
             .query_row(
-                "SELECT settings,last_error IS 'submitted-readback-unconfirmed'
+                "SELECT settings,last_error IS 'submitted-readback-unconfirmed',last_error IS 'withdraw-wkd'
                 FROM pending_targets
                 WHERE root=? AND name=? AND config=? AND desired=?",
                 params![id.root, id.name, id.config, id.revision],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .context("publication superseded")?;
-        let settings: Settings = serde_json::from_str(&raw)?;
+        let mut settings: Settings = serde_json::from_str(&raw)?;
+        if withdrawing || self.deleted(&id.root)? {
+            // A disabled primary may only remove files that it owns.
+            ensure!(
+                matches!(settings.destination, crate::publication::Destination::Wkd),
+                "disabled target"
+            );
+            settings.uids.clear();
+        }
         let (cert, rev) = self.certificate(&id.root)?;
         ensure!(rev == id.revision, "stale publication revision");
         let copies = settings.project(&cert)?;
@@ -147,7 +155,8 @@ impl Authority {
                 )?;
             }
             self.db.execute(
-                "UPDATE targets SET verified=desired,verified_config=config,last_error=NULL
+                "UPDATE targets SET verified=desired,verified_config=config,
+                    last_error=CASE WHEN last_error IS 'withdraw-wkd' THEN 'needs-review' END
                     WHERE root=? AND name=?",
                 params![id.root, id.name],
             )?;
@@ -159,7 +168,7 @@ impl Authority {
             };
             ensure!(
                 self.db.execute(
-                    "UPDATE targets SET last_error=?
+                    "UPDATE targets SET last_error=CASE WHEN last_error IS 'withdraw-wkd' THEN last_error ELSE ? END
                     WHERE root=? AND name=? AND config=? AND desired=? AND EXISTS(SELECT 1
                     FROM pending_targets p
                     WHERE p.root=targets.root AND p.name=targets.name)",

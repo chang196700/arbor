@@ -6,6 +6,7 @@
 *.key
 *.pem
 *.pgp
+revocation.sig
 *.asc
 *.p12
 *.pass

@@ -25,8 +25,11 @@ use std::{
 mod devices;
 mod escrow;
 mod issuance;
+mod management;
 mod recovery;
+mod remote;
 mod targets;
+pub use management::Edit;
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Permissions {
@@ -58,6 +61,28 @@ impl Reason {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Admin {
     Info,
+    Edit {
+        root: String,
+        changes: Edit,
+    },
+    Delete {
+        root: String,
+    },
+    Restore {
+        root: String,
+    },
+    Purge {
+        root: String,
+        confirm: String,
+    },
+    Authorize {
+        name: String,
+        public_key: String,
+    },
+    Administrators,
+    Deauthorize {
+        id: String,
+    },
     Import {
         expected: String,
         secret: Blob,
@@ -173,6 +198,8 @@ pub struct Authority {
     pub(crate) home: PathBuf,
     service: String,
     keys: RefCell<HashMap<String, KeySlot>>,
+    // Only the serialized signer dispatcher can supply an authenticated actor.
+    administrator: RefCell<Option<String>>,
 }
 
 impl Authority {
@@ -193,19 +220,22 @@ impl Authority {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(3))?;
         let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 1, "newer Arbor database");
+        ensure!(version <= 2, "newer Arbor database");
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute(
             "INSERT OR IGNORE INTO server(singleton,service) VALUES (1,?)",
             [uuid()?],
         )?;
         let service = db.query_row("SELECT service FROM server", [], |r| r.get(0))?;
-        Ok(Self {
+        let server = Self {
             db,
             home: home.to_owned(),
             service,
             keys: RefCell::default(),
-        })
+            administrator: RefCell::default(),
+        };
+        server.finish_removals()?;
+        Ok(server)
     }
 
     pub fn service(&self) -> &str {
@@ -227,7 +257,7 @@ impl Authority {
         let mut failed = Vec::new();
         for item in self
             .db
-            .prepare("SELECT fp FROM roots WHERE auto=1")?
+            .prepare("SELECT fp FROM roots WHERE auto=1 AND fp NOT IN (SELECT root FROM root_metadata WHERE deleted_at IS NOT NULL)")?
             .query_map([], |r| r.get::<_, String>(0))?
         {
             let fp = item?;
@@ -287,7 +317,7 @@ impl Authority {
         );
         self.db.execute(
             "UPDATE targets
-                SET desired=?,last_error=CASE WHEN last_error='needs-review' THEN last_error END
+                SET desired=?,last_error=CASE WHEN last_error IN ('needs-review','withdraw-wkd') THEN last_error END
                 WHERE root=?",
             params![revision + 1, root],
         )?;
@@ -305,6 +335,12 @@ impl Authority {
             "INSERT INTO audit(created,root,device,sub,action) VALUES(?,?,?,?,?)",
             params![now(), root, device, sub, action],
         )?;
+        if let Some(id) = self.administrator.borrow().as_deref() {
+            self.db.execute(
+                "INSERT INTO audit_administrators(seq,administrator) VALUES(?,?)",
+                params![self.db.last_insert_rowid(), id],
+            )?;
+        }
         Ok(())
     }
 
@@ -331,17 +367,31 @@ impl Authority {
 
     pub fn admin(&self, cmd: Admin) -> Result<Value> {
         self.expire_keys();
+        if let Some(root) = cmd.mutating_root() {
+            ensure!(
+                !self.deleted(root)?,
+                "primary is disabled; restore it first"
+            );
+        }
         match cmd {
+            Admin::Authorize { name, public_key } => self.authorize_admin(&name, &public_key),
+            Admin::Administrators => self.administrators(),
+            Admin::Deauthorize { id } => self.deauthorize_admin(&id),
+            Admin::Edit { root, changes } => self.edit(&root, changes),
+            Admin::Delete { root } => self.delete(&root),
+            Admin::Restore { root } => self.restore(&root),
+            Admin::Purge { root, confirm } => self.purge(&root, &confirm),
             Admin::Info => {
                 let mut roots = Vec::new();
                 for r in self.db.prepare("SELECT fp,rev,auto,self_rotate,lifetime,renew_window,fp IN (SELECT root
-                        FROM review_roots)
-                        FROM roots
+                        FROM review_roots),coalesce(label,''),deleted_at
+                        FROM roots LEFT JOIN root_metadata ON root=fp
                         ORDER BY fp")?.query_map([],|r|{
                     let fp:String=r.get(0)?;
                     Ok(json!({"primary":fp,"revision":r.get::<_,u64>(1)?,"auto":r.get::<_,bool>(2)?,
                         "self_rotate":r.get::<_,bool>(3)?,"unlocked":self.keys.borrow().contains_key(&fp),
-                        "lifetime":r.get::<_,u64>(4)?,"window":r.get::<_,u64>(5)?,"needs_review":r.get::<_,bool>(6)?}))
+                        "lifetime":r.get::<_,u64>(4)?,"window":r.get::<_,u64>(5)?,"needs_review":r.get::<_,bool>(6)?,
+                        "label":r.get::<_,String>(7)?,"deleted_at":r.get::<_,Option<u64>>(8)?}))
                 })?{roots.push(r?);}
                 Ok(json!({"service":self.service,"paused":self.paused()?,"roots":roots}))
             }
@@ -352,6 +402,7 @@ impl Authority {
                 auto,
             } => {
                 self.check_enabled()?;
+                self.finish_removals()?;
                 let (cert, protected) = pgp::import(&secret.0, &pass)?;
                 let fp = cert.fingerprint().to_hex();
                 ensure!(fingerprint(&expected)? == fp, "wrong primary");
@@ -382,6 +433,7 @@ impl Authority {
                 Ok(json!({"unlocked":true,"pending_revocations":pending}))
             }
             Admin::Lock { root } => {
+                self.certificate(&root)?;
                 self.keys.borrow_mut().remove(&root);
                 self.audit(&root, None, None, "lock")?;
                 Ok(json!({"locked":true}))
@@ -432,11 +484,22 @@ impl Authority {
                 Ok(json!({"certificate":pgp::public_bytes(&self.certificate(&root)?.0)?}))
             }
             Admin::Audit { root } => {
-                let rows=self.db.prepare("SELECT created,device,sub,action
-                        FROM audit
+                let rows = self
+                    .db
+                    .prepare(
+                        "SELECT created,device,sub,action,administrator
+                        FROM audit LEFT JOIN audit_administrators USING(seq)
                         WHERE root=? OR root='*'
-                        ORDER BY seq DESC LIMIT 500")?
-                    .query_map([root],|r|Ok(json!({"time":r.get::<_,u64>(0)?,"device":r.get::<_,Option<String>>(1)?,"sub":r.get::<_,Option<String>>(2)?,"action":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        ORDER BY seq DESC LIMIT 500",
+                    )?
+                    .query_map([root], |r| {
+                        Ok(json!({
+                            "time":r.get::<_,u64>(0)?, "device":r.get::<_,Option<String>>(1)?,
+                            "sub":r.get::<_,Option<String>>(2)?, "action":r.get::<_,String>(3)?,
+                            "administrator":r.get::<_,Option<String>>(4)?
+                        }))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(json!(rows))
             }
             cmd => self.manage(cmd),

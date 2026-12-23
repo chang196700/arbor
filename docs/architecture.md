@@ -1,6 +1,6 @@
 # Arbor 系统架构
 
-[使用说明](../README.md) · [部署与升级](deployment.md) · [运行与恢复](operations.md) · [测试边界](validation.md)
+[使用说明](../README.md) · [客户端管理](administration.md) · [部署与升级](deployment.md) · [运行与恢复](operations.md) · [测试边界](validation.md)
 
 Arbor 管理的是一份持续更新的 OpenPGP 公开证书。每把主密钥有自己的证书、策略、设备和发布目标。设备拿到证书后可以离线使用子密钥，通信对方通过标准 OpenPGP 绑定签名验证它。只有注册、变更和刷新需要访问 Arbor。
 
@@ -12,6 +12,9 @@ flowchart LR
     P -->|私有 HTTP 套接字| G["arbord gateway"]
     D -.->|内置 HTTPS 模式| G
     G -->|device.sock| S["arbord run"]
+    M["arbor admin"] -->|SSH| B["arbord admin-stdio"]
+    B -->|admin.sock| S
+    M -->|HTTPS + HPKE| P
     A["本机 arbord 管理命令"] -->|admin.sock| S
     S --> DB[("SQLite")]
     S --> K["受保护的主私钥文件"]
@@ -25,15 +28,24 @@ flowchart LR
 | 组件 | 可访问的数据与操作 | 隔离方式 |
 | --- | --- | --- |
 | [设备端](../src/client.rs) | 设备身份、软件子私钥、智能卡公钥、证书缓存与未完成操作 | 每个服务、主指纹和设备组合使用独立的私有目录。设备口令保护本地私钥。 |
-| [网关](../src/transport/gateway.rs) | 转发签名请求、领取发布任务、回报发布结果 | HTTP 只接受 `POST /v1/request` 和健康检查。标准部署的网关账户不能读取签发目录。 |
+| [网关](../src/transport/gateway.rs) | 转发签名请求、领取发布任务、回报发布结果 | HTTP 接受 `POST /v1/request`、`POST /v1/admin` 管理密文和 `GET /healthz`。标准部署的网关账户不能读取签发目录。 |
 | [签发器](../src/authority.rs) | 核验设备请求，持有已解锁的签名器，执行数据库写入 | 独占目录锁和单写入循环。systemd 部署中只允许 Unix 套接字。 |
+| [客户端管理](../src/admin/mod.rs) | 主密钥生成与备份、过滤本机导入、配置与授权操作 | 通过 SSH 或已配对的 HTTPS 凭据访问。管理员凭据和设备身份独立。 |
 | [本机管理](../src/transport.rs) | 导入、解锁、审批、撤销、策略与恢复 | `admin.sock` 位于签发目录，权限为 `0600`。管理消息与设备消息分别解析。 |
 
 签发端是信任根。每把主密钥可独立锁定和授权，但同一服务中的密钥共享进程和主机权限。主机管理员、签发用户和解锁环境都必须可信。TLS 入口及网关能看到设备请求、邀请、响应和托管密文，能阻断传输。公开证书与设备请求均有各自的签名校验，网络可达性本身不授予签发权限。
 
+## 管理通道
+
+[管理客户端](../src/admin/connection.rs)固定签发器标识。SSH 使用已知主机密钥，经 `arbord admin-stdio` 转发一次有长度限制的请求，远程命令中只传入受约束的签发目录。口令及密钥包通过标准输入发送。SSH 身份必须有本机管理权限。
+
+HTTPS 与设备共用网关。客户端与签发器使用 [RFC 9180 Auth 模式](https://www.rfc-editor.org/rfc/rfc9180.html#section-5.1.2)，通过 [hpke](../src/admin/channel.rs) 对管理请求和响应分别认证加密，套件为 X25519、HKDF-SHA256 与 ChaCha20-Poly1305。双方使用独立的长期凭据。上下文绑定方向、服务与授权编号。回复还绑定本次请求的随机数。网关接触授权编号、密文及流量信息。应保护长期凭据，尤其是签发端的 `admin.key`。
+
+[签发器](../src/authority/remote.rs)校验授权状态、请求时间与随机数。防重放记录在执行命令前单独提交。管理者登记、取消授权与灾难恢复要求访问 `admin.sock`。进入恢复模式会撤销已配对的 HTTPS 身份。SSH 与套接字管理仍可用于复核。
+
 ## 主密钥与设备身份
 
-1. `arbor prepare-primary` 在原持有端检查完整指纹，导出一把受口令保护的主私钥和完整公开证书，再重新解析输出，确认没有子私钥。`arbord import` 拒绝含子私钥的输入，验证主私钥口令和试签结果。主私钥用 Argon2 S2K、AES-256 和 OCB 重新保护后单独落盘。
+1. `arbor admin create` 在本机生成仅有认证用途的主密钥，并先保存受保护的备份和撤销签名。已有主密钥可用 `arbor admin import` 导入。它与 `arbor prepare-primary` 在原持有端检查完整指纹，导出一把受口令保护的主私钥和完整公开证书，再重新解析输出，确认没有子私钥。`arbord import` 拒绝含子私钥的输入，验证主私钥口令和试签结果。主私钥用 Argon2 S2K、AES-256 和 OCB 重新保护后单独落盘。
 2. 导入后默认锁定。`unlock` 将该主密钥的签名器保留在内存，直到超时、主动锁定或进程退出。自动模式在启动时单独读取按指纹命名的系统凭据。签发器只对经授权的证书变更调用主密钥。
 3. `arbor init` 在设备上生成独立的 v6 Ed25519 身份，保存可信渠道取得的服务标识、主指纹和端点。身份密钥只用来签署 Arbor 协议请求。业务 S、A、E 子密钥分别生成。
 4. 设备可凭一次性邀请完成登记，或发出待审批请求。管理员核对设备身份指纹，给出可签发的用途、E 名额和托管权限。领取某把 E 的授权单独记录。
@@ -75,6 +87,8 @@ OpenPGP 数据包遵循 [RFC 9580](https://www.rfc-editor.org/rfc/rfc9580.html#s
 | 状态 | 保存位置 | 更新约束 |
 | --- | --- | --- |
 | 主私钥 | 签发目录 `keys/<主指纹>` | 每把主私钥单独加密。私钥文件与 SQLite 需一起备份，解锁凭据单独保管。 |
+| 管理通道 | 服务端 `admin.key`、`administrators`、`admin_nonces`、`audit_administrators`，客户端 `config.json`、`credential.key` | 服务端保留客户端公钥及授权记录。HTTPS 变更的审计条目关联凭据编号。 |
+| 主密钥生命周期 | `root_metadata`、`pending_key_removal` | 停用保留证书与授权。永久删除需先停用并完成 WKD 清理。数据库事务提交后清理密钥文件，启动时重试未完成的删除。 |
 | 身份和证书 | `server`、`roots`、`devices`、`subjects` | 证书版本递增。设备拒绝已见版本回退、同版本内容冲突及不一致的公开绑定。 |
 | 授权与操作 | `invites`、`grants`、`nonces`、`operations`、`pending_revocations`、`audit` | 邀请按摘要保存。设备授权、策略和证书各有版本。服务端记录变更，设备端保存未完成意图。 |
 | [托管 E](../src/authority/escrow.rs) | `escrow` | 一把 E 只能有一个生效的密文版本。所有者本地加密，上传、回读、解锁试验并确认后，新密文才生效。 |

@@ -69,6 +69,15 @@ pub fn private_dir(path: &Path) -> Result<()> {
 }
 
 pub fn write_atomic(path: &Path, data: &[u8], public: bool) -> Result<()> {
+    write_file(path, data, public, false)
+}
+
+/// Write a private output without replacing an existing file or symlink.
+pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
+    write_file(path, data, false, true)
+}
+
+fn write_file(path: &Path, data: &[u8], public: bool, exclusive: bool) -> Result<()> {
     let parent = path.parent().context("missing parent directory")?;
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
@@ -84,7 +93,12 @@ pub fn write_atomic(path: &Path, data: &[u8], public: bool) -> Result<()> {
         }))?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    if exclusive {
+        tmp.persist_noclobber(path)
+            .with_context(|| format!("cannot create new file {}", path.display()))?;
+    } else {
+        tmp.persist(path)?;
+    }
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }

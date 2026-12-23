@@ -6,6 +6,7 @@ use super::*;
 impl Authority {
     pub(super) fn root_ready(&self, root: &str) -> Result<()> {
         self.check_enabled()?;
+        ensure!(!self.deleted(root)?, "primary is disabled");
         let pending: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM review_roots WHERE root=?)",
             [root],
@@ -29,7 +30,8 @@ impl Authority {
         let tx = self.db.unchecked_transaction()?;
         if !resume {
             self.keys.borrow_mut().clear();
-            self.db.execute_batch("DELETE FROM invites;
+            self.db.execute_batch("UPDATE administrators SET revoked=unixepoch() WHERE revoked IS NULL;
+                DELETE FROM invites;
                 DELETE FROM grants;
                 DELETE FROM operations WHERE status IN ('pending','approved','ready');
                 UPDATE devices SET state='review',permissions='{}' WHERE state IN ('active','pending');

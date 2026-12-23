@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod challenge;
+pub mod management;
 pub type PublicSub = Key<PublicParts, SubordinateRole>;
 pub type SecretSub = Key<SecretParts, SubordinateRole>;
 pub type Primary = Key<SecretParts, PrimaryRole>;

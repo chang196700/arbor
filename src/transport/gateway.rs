@@ -1,4 +1,4 @@
-//! TLS terminator. The HTTP router only accepts signed device envelopes.
+//! TLS terminator. Administrative requests remain sealed through this process.
 use super::*;
 use axum::{
     Json, Router,
@@ -119,6 +119,19 @@ async fn health(State(g): State<Gateway>) -> Result<Json<Value>, StatusCode> {
     }
 }
 
+async fn admin_relay(
+    State(g): State<Gateway>,
+    Json(packet): Json<SealedAdmin>,
+) -> Result<Json<SealedAdmin>, StatusCode> {
+    let reply = tokio::task::spawn_blocking(move || {
+        rpc::<SealedAdmin>(&g.socket, &Call::SealedAdmin(packet))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // Do not reveal whether a pairing exists or why authentication failed.
+    reply.map(Json).map_err(|_| StatusCode::FORBIDDEN)
+}
+
 fn router(socket: PathBuf) -> Router {
     let state = Gateway {
         socket,
@@ -129,6 +142,10 @@ fn router(socket: PathBuf) -> Router {
         .route("/healthz", get(health))
         .route("/v1/request", post(handle))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .route(
+            "/v1/admin",
+            post(admin_relay).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), limit))
         .with_state(state)
 }

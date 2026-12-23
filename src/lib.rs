@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub use sequoia_openpgp as openpgp;
 
+pub mod admin;
 pub mod authority;
 pub mod card;
 pub mod client;

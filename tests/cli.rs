@@ -105,6 +105,9 @@ fn local_proxy_health_and_isolation() -> Result<()> {
     assert!(health.starts_with("HTTP/1.1 200") && health.contains("\"status\":\"ok\""));
     let admin = r#"{"command":"info"}"#;
     assert!(request("POST", "/admin", admin)?.starts_with("HTTP/1.1 404"));
+    assert!(request("POST", "/v1/admin", admin)?.starts_with("HTTP/1.1 422"));
+    let sealed = serde_json::json!({"id":uuid()?,"enc":"AA==","body":"AA=="}).to_string();
+    assert!(request("POST", "/v1/admin", &sealed)?.starts_with("HTTP/1.1 403"));
     assert!(request("POST", "/v1/request", admin)?.starts_with("HTTP/1.1 422"));
     run(dir, true, &["recovery"])?;
     assert!(request("GET", "/healthz", "")?.starts_with("HTTP/1.1 503"));
@@ -248,5 +251,283 @@ fn run_https(direct: bool) -> Result<()> {
     let bytes = fs::read(dir.join("public.pgp"))?;
     assert_eq!(bytes, fs::read(dir.join("device/certificate.pgp"))?);
     assert!(pgp::revoked(&pgp::parse_cert(&Blob(bytes))?, sub)?);
+    Ok(())
+}
+
+#[test]
+fn administrator_ssh_and_https_work_without_a_device_profile() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::Builder::new()
+        .prefix("arbor-admin")
+        .tempdir_in("/tmp")?;
+    let dir = tmp.path();
+    common::tls::certificates(dir)?;
+    write_atomic(&dir.join("admin.pass"), b"test-primary", false)?;
+    let _signer = start(dir, &["--home", "server", "run"])?;
+    wait_for(|| dir.join("server/admin.sock").exists())?;
+    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let _gateway = start(
+        dir,
+        &[
+            "gateway",
+            "--socket",
+            "server/device.sock",
+            "--listen",
+            &addr.to_string(),
+            "--tls-cert",
+            "leaf.pem",
+            "--tls-key",
+            "leaf.key",
+            "--interval",
+            "0",
+        ],
+    )?;
+    wait_for(|| TcpStream::connect(addr).is_ok())?;
+    // Only replace the SSH executable. The remote command and both Unix
+    // sockets use the real arbord binary and wire format.
+    let ssh = dir.join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+set -eu
+while [ "$1" != "--" ]; do shift; done
+shift
+test "$1" = "admin@fixture"
+test "$2" = "/usr/local/bin/arbord"
+test "$3" = "--home"
+test "$4" = "/var/lib/arbor"
+test "$5" = "admin-stdio"
+test "$#" = 5
+exec "$TEST_ARBOR_SERVER" --home server admin-stdio
+"#,
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let invoke = |profile: &str, args: &[&str]| -> Result<Value> {
+        let result = Command::new(env!("CARGO_BIN_EXE_arbor"))
+            .current_dir(dir)
+            .env("PATH", dir)
+            .env("TEST_ARBOR_SERVER", env!("CARGO_BIN_EXE_arbord"))
+            .env("ARBOR_HOME", dir.join("unused-device"))
+            .env("ARBOR_ADMIN_HOME", dir.join(profile))
+            .args(["admin", "--password-file", "admin.pass"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "admin {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(serde_json::from_slice(&result.stdout)?)
+    };
+    let admin = |args: &[&str]| invoke("config", args);
+    let config = admin(&["init", "--ssh", "admin@fixture"])?;
+    assert_eq!(config["default"], "ssh");
+    let url = format!("https://signer.example.test:{}", addr.port());
+    let https = [
+        "--server",
+        &url,
+        "--ca-file",
+        "ca.pem",
+        "--connect-ip",
+        "127.0.0.1",
+    ];
+    let pair = admin(&[&["pair", "--name", "desktop"][..], &https].concat())?;
+    assert_eq!(pair["service"], config["service"]);
+    assert_eq!(pair["default"], "ssh");
+    assert_eq!(
+        admin(&["--via", "https", "list"])?["service"],
+        config["service"]
+    );
+    let id = pair["https"]["id"].as_str().unwrap();
+    let created = admin(&[
+        "--via",
+        "https",
+        "create",
+        "--uid",
+        "Admin Test <a@example.org>",
+        "--key-version",
+        "6",
+    ])?;
+    let fp = created["primary"].as_str().unwrap();
+    let backup = Path::new(created["backup"].as_str().unwrap());
+    for name in ["primary.pgp", "public.pgp", "revocation.sig"] {
+        assert_eq!(
+            fs::metadata(backup.join(name))?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(created["unlocked"], false);
+    admin(&["unlock", fp])?;
+    admin(&[
+        "--via", "https", "edit", fp, "--label", "work", "--window", "300",
+    ])?;
+    assert_eq!(admin(&["show", fp])?["label"], "work");
+    let audit = admin(&["audit", fp])?;
+    assert_eq!(audit[0]["action"], "edit");
+    assert_eq!(audit[0]["administrator"], id);
+    assert_eq!(audit[1]["action"], "unlock");
+    assert!(audit[1]["administrator"].is_null());
+    assert_eq!(audit[2]["administrator"], id);
+    admin(&[
+        "--via", "https", "invite", fp, "--issue", "s,e", "--out", "invite",
+    ])?;
+    assert_eq!(
+        fs::metadata(dir.join("invite"))?.permissions().mode() & 0o777,
+        0o600
+    );
+    admin(&["export", fp, "--out", "export.pgp"])?;
+    assert_eq!(
+        fs::read(dir.join("export.pgp"))?,
+        fs::read(backup.join("public.pgp"))?
+    );
+    assert!(admin(&["export", fp, "--out", "invite"]).is_err());
+    assert_eq!(
+        admin(&["--via", "https", "delete", fp])?["recoverable"],
+        true
+    );
+    assert!(admin(&["unlock", fp]).is_err());
+    admin(&["restore", fp])?;
+    assert_eq!(admin(&["info"])?["roots"][0]["unlocked"], false);
+    assert!(admin(&["purge", fp, "--confirm", fp]).is_err());
+    admin(&["delete", fp])?;
+    assert!(admin(&["purge", fp, "--confirm", &"A".repeat(64)]).is_err());
+    admin(&["--via", "https", "purge", fp, "--confirm", fp])?;
+    assert_eq!(admin(&["info"])?["roots"], serde_json::json!([]));
+    admin(&[
+        "--via",
+        "https",
+        "import",
+        "--primary",
+        fp,
+        "--file",
+        backup.join("primary.pgp").to_str().unwrap(),
+    ])?;
+    // A second administrator receives a public ticket without ever using SSH.
+    let pk = invoke("second", &["keygen"])?;
+    admin(&[
+        "authorize",
+        "--name",
+        "guest",
+        "--public-key",
+        pk["public_key"].as_str().unwrap(),
+        "--out",
+        "ticket",
+    ])?;
+    let init = invoke(
+        "second",
+        &[&["init", "--ticket", "ticket"][..], &https].concat(),
+    )?;
+    assert_eq!(init["default"], "https");
+    assert_eq!(invoke("second", &["show", fp])?["primary"], fp);
+    assert!(invoke("second", &["deauthorize", id]).is_err());
+    admin(&["use", "https"])?;
+    admin(&["--via", "ssh", "deauthorize", id])?;
+    assert!(admin(&["info"]).is_err()); // No silent fallback to SSH.
+    admin(&["use", "ssh"])?;
+    assert!(admin(&["--ssh", "bad;host", "info"]).is_err());
+    assert!(
+        admin(&[
+            "init",
+            "--ssh",
+            "admin@fixture",
+            "--service",
+            &"a".repeat(64)
+        ])
+        .is_err()
+    );
+    assert!(!dir.join("unused-device").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires gpg and an isolated GnuPG agent"]
+fn admin_imports_from_gpg_with_a_private_subkey() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::Builder::new()
+        .prefix("arb-gpg")
+        .tempdir_in("/tmp")?;
+    let dir = tmp.path();
+    let pass = dir.join("primary.pass");
+    write_new(&pass, b"test only temporary passphrase")?;
+    private_dir(&dir.join("gpg-home"))?;
+    // Only inject the noninteractive pinentry options for this disposable keyring.
+    let helper = dir.join("gpg");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+set -eu
+PATH="$ORIGINAL_PATH"
+export PATH
+exec gpg --batch --no-tty --pinentry-mode loopback --passphrase-file primary.pass "$@"
+"#,
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+    let command = |binary: &Path, args: &[&str]| -> Result<Vec<u8>> {
+        let output = Command::new(binary)
+            .current_dir(dir)
+            .env("GNUPGHOME", dir.join("unused"))
+            .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
+            .env("PATH", dir)
+            .env("ARBOR_ADMIN_HOME", dir.join("admin"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    };
+    let gpg = |args: &[&str]| {
+        command(
+            &helper,
+            &[&["--no-options", "--homedir", "gpg-home"][..], args].concat(),
+        )
+    };
+    gpg(&[
+        "--quick-generate-key",
+        "Fixture <test@example.org>",
+        "ed25519",
+        "cert",
+        "1d",
+    ])?;
+    let initial = gpg(&["--export", "test@example.org"])?;
+    let fp = pgp::parse_cert(&Blob(initial))?.fingerprint().to_hex();
+    gpg(&["--quick-add-key", &fp, "cv25519", "encr", "1d"])?;
+    let complete = gpg(&["--export-secret-keys", &fp])?;
+    assert!(pgp::import(&complete, "test only temporary passphrase").is_err());
+    let _signer = start(dir, &["--home", "server", "run"])?;
+    let socket = dir.join("server/admin.sock");
+    wait_for(|| socket.exists())?;
+    let admin = |args: &[&str]| -> Result<Value> {
+        let result = command(
+            Path::new(env!("CARGO_BIN_EXE_arbor")),
+            &[&["admin", "--password-file", "primary.pass"][..], args].concat(),
+        )?;
+        Ok(serde_json::from_slice(&result)?)
+    };
+    admin(&["init", "--socket", socket.to_str().unwrap()])?;
+    let import = |primary: &str| {
+        admin(&[
+            "import",
+            "--from-gpg",
+            "--primary",
+            primary,
+            "--gpg-home",
+            "gpg-home",
+        ])
+    };
+    assert!(import(&"F".repeat(40)).is_err());
+    assert_eq!(import(&fp)?["unlocked"], false);
+    assert_eq!(admin(&["unlock", &fp])?["unlocked"], true);
+    admin(&["export", &fp, "--out", "public.pgp"])?;
+    let cert = pgp::parse_cert(&Blob(fs::read(dir.join("public.pgp"))?))?;
+    assert_eq!(cert.fingerprint().to_hex(), fp);
+    assert_eq!(cert.keys().subkeys().count(), 1);
+    assert!(!cert.is_tsk());
+    assert_eq!(fs::read_dir(dir.join("server/keys"))?.count(), 1);
+    assert!(!dir.join("unused").exists());
     Ok(())
 }

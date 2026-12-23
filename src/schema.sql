@@ -10,6 +10,20 @@ CREATE TABLE IF NOT EXISTS roots (
   auto INTEGER NOT NULL, self_rotate INTEGER NOT NULL DEFAULT 0, policy INTEGER NOT NULL DEFAULT 1,
   lifetime INTEGER NOT NULL DEFAULT 7776000, renew_window INTEGER NOT NULL DEFAULT 1209600
 );
+CREATE TABLE IF NOT EXISTS root_metadata (
+  root TEXT PRIMARY KEY REFERENCES roots, label TEXT NOT NULL DEFAULT '', deleted_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS pending_key_removal (root TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS administrators (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, public_key TEXT NOT NULL,
+  created INTEGER NOT NULL, last_used INTEGER, revoked INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS distinct_admin_keys
+  ON administrators(public_key) WHERE revoked IS NULL;
+CREATE TABLE IF NOT EXISTS admin_nonces (
+  administrator TEXT NOT NULL REFERENCES administrators, nonce TEXT NOT NULL, deadline INTEGER NOT NULL,
+  PRIMARY KEY(administrator,nonce)
+);
 CREATE TABLE IF NOT EXISTS devices (
   root TEXT NOT NULL REFERENCES roots, id TEXT NOT NULL, pub BLOB NOT NULL, state TEXT NOT NULL,
   auth INTEGER NOT NULL DEFAULT 1, permissions TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(root,id)
@@ -50,6 +64,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS replacement ON operations(root,old)
 CREATE TABLE IF NOT EXISTS audit (
   seq INTEGER PRIMARY KEY,created INTEGER NOT NULL,root TEXT NOT NULL,device TEXT,sub TEXT,action TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_administrators (
+  seq INTEGER PRIMARY KEY REFERENCES audit ON DELETE CASCADE,
+  administrator TEXT NOT NULL REFERENCES administrators
+);
 CREATE TABLE IF NOT EXISTS targets (
   root TEXT NOT NULL REFERENCES roots,name TEXT NOT NULL,settings TEXT NOT NULL,config INTEGER NOT NULL,
   desired INTEGER NOT NULL,verified INTEGER NOT NULL DEFAULT 0,verified_config INTEGER NOT NULL DEFAULT 0,
@@ -66,7 +84,12 @@ CREATE TABLE IF NOT EXISTS review_escrow (
 );
 DROP VIEW IF EXISTS pending_targets;
 CREATE VIEW pending_targets AS
-  SELECT * FROM targets WHERE root NOT IN (SELECT root FROM review_roots)
-    AND last_error IS NOT 'needs-review'
-    AND (verified_config<>config OR (verified<>desired AND json_array_length(settings,'$.uids')>0));
-PRAGMA user_version=1;
+  SELECT * FROM targets t WHERE root NOT IN (SELECT root FROM review_roots)
+    AND (
+      (root NOT IN (SELECT root FROM root_metadata WHERE deleted_at IS NOT NULL)
+       AND last_error IS NOT 'needs-review' AND last_error IS NOT 'withdraw-wkd'
+       AND (verified_config<>config OR (verified<>desired AND json_array_length(settings,'$.uids')>0)))
+      OR ((last_error='withdraw-wkd' OR root IN (SELECT root FROM root_metadata WHERE deleted_at IS NOT NULL))
+          AND EXISTS(SELECT 1 FROM wkd_paths w WHERE w.root=t.root AND w.name=t.name))
+    );
+PRAGMA user_version=2;

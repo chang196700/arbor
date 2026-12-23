@@ -16,9 +16,13 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name = "arbor", version, about = "Arbor OpenPGP device client")]
+#[command(
+    name = "arbor",
+    version,
+    about = "Arbor OpenPGP device and administration client"
+)]
 struct Cli {
-    /// One private profile directory for this device, service and primary.
+    /// Device profile directory. Admin commands use --admin-home separately.
     #[arg(
         long,
         global = true,
@@ -26,7 +30,7 @@ struct Cli {
         default_value = ".arbor/device"
     )]
     home: PathBuf,
-    /// Read local identity and key protection password from a private file.
+    /// Private passphrase file (primary passphrase for admin operations).
     #[arg(long, global = true)]
     password_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -67,6 +71,8 @@ impl KeyOptions {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage a signer from here via SSH, paired HTTPS or a local socket.
+    Admin(arbor::admin::Options),
     /// Update this client from a verified immutable GitHub release.
     Update(arbor::update::Options),
     /// Offline. Export only the encrypted primary secret, leaving subkeys public.
@@ -203,6 +209,7 @@ fn main() -> Result<()> {
     let home = &args.home;
     let local = || password(args.password_file.as_deref(), "Local Arbor passphrase: ");
     match args.command {
+        Command::Admin(options) => return print_json(options.run(args.password_file.as_deref())?),
         Command::Update(options) => {
             return print_json(serde_json::to_value(
                 options.run(arbor::update::Program::Client)?,
@@ -447,4 +454,10 @@ fn update(target: &mut Option<PathBuf>, new: Option<&Path>, disable: bool) -> Re
         *target = Some(fs::canonicalize(path)?);
     }
     Ok(())
+}
+
+#[test]
+fn command_schema_is_consistent() {
+    use clap::CommandFactory;
+    Cli::command().debug_assert();
 }

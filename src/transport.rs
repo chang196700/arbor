@@ -1,6 +1,7 @@
 //! Length-delimited local RPC. Admin messages and gateway messages are
 //! deserialized on distinct, filesystem-protected Unix domain sockets.
 use crate::{
+    admin::channel::Envelope as SealedAdmin,
     authority::{Admin, Authority},
     client::{Profile, Remote},
     protocol::{Envelope, Reply},
@@ -31,12 +32,13 @@ pub mod gateway;
 enum Call {
     Health,
     Device(Envelope),
+    SealedAdmin(SealedAdmin),
     Jobs,
     Fetch(JobId),
     Receipt(JobId, Delivery),
 }
 
-fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_BODY,
         "invalid local frame length"
@@ -46,7 +48,7 @@ fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_frame(stream: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_frame(stream: &mut impl Read) -> Result<Zeroizing<Vec<u8>>> {
     let mut prefix = [0u8; 4];
     stream.read_exact(&mut prefix)?;
     let len = u32::from_be_bytes(prefix) as usize;
@@ -72,6 +74,54 @@ pub fn admin(home: &Path, cmd: Admin) -> Result<Value> {
     rpc(&home.join("admin.sock"), &cmd)
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdminRequest {
+    pub service: Option<String>,
+    pub request: Admin,
+}
+
+pub(crate) fn local_request(socket: &Path, frame: &AdminRequest) -> Result<Value> {
+    rpc(socket, frame)
+}
+
+/// One bounded command per SSH process. All inputs, passphrases and outputs
+/// use the authenticated stream, never argv, a TTY, or remote staging files.
+pub fn admin_stdio(home: &Path) -> Result<()> {
+    let frame = read_frame(&mut std::io::stdin().lock())?;
+    let command: AdminRequest = serde_json::from_slice(&frame)?;
+    let result = local_request(&home.join("admin.sock"), &command).map_err(|e| e.to_string());
+    let data = Zeroizing::new(serde_json::to_vec(&result)?);
+    let mut stdout = std::io::stdout().lock();
+    write_frame(&mut stdout, &data)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+pub(crate) fn https_client(
+    origin: &str,
+    connect_ip: Option<std::net::IpAddr>,
+    ca_file: Option<&Path>,
+) -> Result<(reqwest::blocking::Client, reqwest::Url)> {
+    let url = https_origin(origin)?;
+    let mut client = reqwest::blocking::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60));
+    if let Some(ip) = connect_ip {
+        let host = url
+            .domain()
+            .context("--connect-ip requires an HTTPS hostname")?;
+        // Preserve the HTTPS name for SNI and the certificate check.
+        client = client.no_proxy().resolve(host, (ip, 0).into());
+    }
+    if let Some(ca) = ca_file {
+        client = client.add_root_certificate(reqwest::Certificate::from_pem(&fs::read(ca)?)?);
+    }
+    Ok((client.build()?, url))
+}
+
 pub enum Endpoint {
     Unix(PathBuf),
     Https(reqwest::blocking::Client, reqwest::Url),
@@ -90,25 +140,12 @@ impl Endpoint {
             );
             Ok(Self::Unix(path.into()))
         } else {
-            let url = https_origin(&profile.endpoint)?.join("v1/request")?;
-            let mut client = reqwest::blocking::Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(60));
-            if let Some(ip) = profile.connect_ip {
-                let host = url
-                    .domain()
-                    .context("--connect-ip requires an HTTPS hostname")?;
-                // Only override the dial address. The original hostname still
-                // determines SNI, the HTTP Host header and certificate checks.
-                client = client.no_proxy().resolve(host, (ip, 0).into());
-            }
-            if let Some(ca) = &profile.ca_file {
-                client =
-                    client.add_root_certificate(reqwest::Certificate::from_pem(&fs::read(ca)?)?);
-            }
-            Ok(Self::Https(client.build()?, url))
+            let (client, url) = https_client(
+                &profile.endpoint,
+                profile.connect_ip,
+                profile.ca_file.as_deref(),
+            )?;
+            Ok(Self::Https(client, url.join("v1/request")?))
         }
     }
 }
@@ -195,11 +232,22 @@ fn listener(socket: UnixListener, admin: bool, queue: SyncSender<Work>) {
 
 fn dispatch(server: &Authority, admin: bool, bytes: &[u8]) -> Result<Value> {
     if admin {
+        if let Ok(bound) = serde_json::from_slice::<AdminRequest>(bytes) {
+            ensure!(
+                match &bound.service {
+                    Some(service) => server.service() == service,
+                    None => matches!(bound.request, Admin::Info),
+                },
+                "wrong or missing signer service ID"
+            );
+            return server.admin(bound.request);
+        }
         return server.admin(serde_json::from_slice(bytes)?);
     }
     match serde_json::from_slice::<Call>(bytes)? {
         Call::Health => Ok(json!(!server.paused()?)),
         Call::Device(request) => Ok(serde_json::to_value(server.handle(request)?)?),
+        Call::SealedAdmin(packet) => Ok(serde_json::to_value(server.remote_admin(packet)?)?),
         Call::Jobs => Ok(serde_json::to_value(server.jobs()?)?),
         Call::Fetch(id) => Ok(serde_json::to_value(server.job(id)?)?),
         Call::Receipt(id, status) => {
