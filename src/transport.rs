@@ -58,20 +58,22 @@ pub(crate) fn read_frame(stream: &mut impl Read) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-fn rpc<R: DeserializeOwned>(socket: &Path, req: &impl Serialize) -> Result<R> {
+fn rpc<R: DeserializeOwned>(socket: &Path, req: impl Serialize) -> Result<R> {
     let mut s = UnixStream::connect(socket)
         .with_context(|| format!("cannot connect to {}", socket.display()))?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let raw = Zeroizing::new(serde_json::to_vec(req)?);
+    let raw = Zeroizing::new(serde_json::to_vec(&req)?);
+    drop(req);
     write_frame(&mut s, &raw)?;
+    drop(raw);
     let response: Result<R, String> = serde_json::from_slice(&read_frame(&mut s)?)?;
     response.map_err(anyhow::Error::msg)
 }
 
 pub fn admin(home: &Path, cmd: Admin) -> Result<Value> {
     private_dir(home)?;
-    rpc(&home.join("admin.sock"), &cmd)
+    rpc(&home.join("admin.sock"), cmd)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,7 +83,7 @@ pub(crate) struct AdminRequest {
     pub request: Admin,
 }
 
-pub(crate) fn local_request(socket: &Path, frame: &AdminRequest) -> Result<Value> {
+pub(crate) fn local_request(socket: &Path, frame: AdminRequest) -> Result<Value> {
     rpc(socket, frame)
 }
 
@@ -90,7 +92,8 @@ pub(crate) fn local_request(socket: &Path, frame: &AdminRequest) -> Result<Value
 pub fn admin_stdio(home: &Path) -> Result<()> {
     let frame = read_frame(&mut std::io::stdin().lock())?;
     let command: AdminRequest = serde_json::from_slice(&frame)?;
-    let result = local_request(&home.join("admin.sock"), &command).map_err(|e| e.to_string());
+    drop(frame);
+    let result = local_request(&home.join("admin.sock"), command).map_err(|e| e.to_string());
     let data = Zeroizing::new(serde_json::to_vec(&result)?);
     let mut stdout = std::io::stdout().lock();
     write_frame(&mut stdout, &data)?;
@@ -153,7 +156,7 @@ impl Endpoint {
 impl Remote for Endpoint {
     fn send(&self, req: Envelope) -> Result<Reply> {
         match self {
-            Self::Unix(path) => rpc(path, &Call::Device(req)),
+            Self::Unix(path) => rpc(path, Call::Device(req)),
             Self::Https(client, url) => {
                 let response = client
                     .post(url.clone())
@@ -230,9 +233,9 @@ fn listener(socket: UnixListener, admin: bool, queue: SyncSender<Work>) {
     }
 }
 
-fn dispatch(server: &Authority, admin: bool, bytes: &[u8]) -> Result<Value> {
+fn dispatch(server: &Authority, admin: bool, bytes: Zeroizing<Vec<u8>>) -> Result<Value> {
     if admin {
-        if let Ok(bound) = serde_json::from_slice::<AdminRequest>(bytes) {
+        if let Ok(bound) = serde_json::from_slice::<AdminRequest>(&bytes) {
             ensure!(
                 match &bound.service {
                     Some(service) => server.service() == service,
@@ -240,11 +243,14 @@ fn dispatch(server: &Authority, admin: bool, bytes: &[u8]) -> Result<Value> {
                 },
                 "wrong or missing signer service ID"
             );
+            drop(bytes);
             return server.admin(bound.request);
         }
-        return server.admin(serde_json::from_slice(bytes)?);
+        let command = serde_json::from_slice(&bytes)?;
+        drop(bytes);
+        return server.admin(command);
     }
-    match serde_json::from_slice::<Call>(bytes)? {
+    match serde_json::from_slice::<Call>(&bytes)? {
         Call::Health => Ok(json!(!server.paused()?)),
         Call::Device(request) => Ok(serde_json::to_value(server.handle(request)?)?),
         Call::SealedAdmin(packet) => Ok(serde_json::to_value(server.remote_admin(packet)?)?),
@@ -298,7 +304,7 @@ pub fn run(
         server.expire_keys();
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(w) => {
-                let result = dispatch(&server, w.admin, &w.frame).map_err(|e| e.to_string());
+                let result = dispatch(&server, w.admin, w.frame).map_err(|e| e.to_string());
                 let response = serde_json::to_vec(&result)?;
                 let _ = w.response.send(response);
             }
@@ -311,16 +317,16 @@ pub fn run(
 /// Re-fetch each target at the point of use; never reuse a queued public
 /// projection across revisions. Failed targets do not block other targets.
 pub fn publish_once(socket: &Path, publisher: &Publisher) -> Result<Vec<Value>> {
-    let ids: Vec<JobId> = rpc(socket, &Call::Jobs)?;
+    let ids: Vec<JobId> = rpc(socket, Call::Jobs)?;
     let mut results = Vec::new();
     for id in ids {
         let result = (|| -> Result<(Delivery, Option<String>)> {
-            let mut job: Job = rpc(socket, &Call::Fetch(id.clone()))?;
+            let mut job: Job = rpc(socket, Call::Fetch(id.clone()))?;
             let _lock = if matches!(job.destination, crate::publication::Destination::Wkd) {
                 let lock = publisher.lock()?;
                 // A preceding writer may have completed while we acquired
                 // the directory lock. Revalidate both epochs under the lock.
-                job = rpc(socket, &Call::Fetch(id.clone()))?;
+                job = rpc(socket, Call::Fetch(id.clone()))?;
                 lock
             } else {
                 None
@@ -335,7 +341,7 @@ pub fn publish_once(socket: &Path, publisher: &Publisher) -> Result<Vec<Value>> 
             }
         })();
         let (delivery, error) = result.unwrap_or_else(|e| (Delivery::Failed, Some(e.to_string())));
-        let stored = rpc::<()>(socket, &Call::Receipt(id.clone(), delivery)).is_ok();
+        let stored = rpc::<()>(socket, Call::Receipt(id.clone(), delivery)).is_ok();
         results.push(json!({"job":id,"delivery":delivery,"recorded":stored,"error":error}));
     }
     Ok(results)

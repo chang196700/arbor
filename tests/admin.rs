@@ -107,6 +107,8 @@ fn immediate_restore_finishes_wkd_withdrawal_without_republishing() -> Result<()
 
 #[test]
 fn client_generated_primaries_have_encrypted_backups_and_matching_revocations() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let auth = Authority::open(&tmp.path().join("signer"))?;
     for (version, algorithm) in [
         (4, A::Curve25519),
         (4, A::P256),
@@ -129,7 +131,22 @@ fn client_generated_primaries_have_encrypted_backups_and_matching_revocations() 
         assert_eq!(cert.fingerprint().to_hex(), created.fingerprint);
         assert_eq!(cert.primary_key().key().version(), version);
         assert!(cert.keys().subkeys().next().is_none());
-        assert!(!pgp::parse_cert(&Blob(created.public))?.is_tsk());
+        let public = Blob(created.public);
+        assert!(!pgp::parse_cert(&public)?.is_tsk());
+        let protected = arbor::openpgp::Cert::from_bytes(&created.secret)?
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()?;
+        let upload = pgp::PrimaryUpload::new(auth.service(), &public, protected, &"backup".into())?;
+        let result = auth.admin(Admin::Merge {
+            expected: created.fingerprint.clone(),
+            bundle: public,
+            primary: Some(upload),
+            auto: false,
+            managed: vec![],
+        })?;
+        assert_eq!(result["unlocked"], false);
         assert!(pgp::import(&created.secret, "wrong").is_err());
         let revocation = Packet::from_bytes(&created.revocation)?;
         let revoked = cert.insert_packets(revocation)?.0;

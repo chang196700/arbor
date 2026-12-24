@@ -48,7 +48,9 @@ impl Ssh {
                     .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c)),
             "expected an absolute remote directory without shell metacharacters"
         );
+
         let bytes = Zeroizing::new(serde_json::to_vec(&frame)?);
+        drop(frame);
         ensure!(bytes.len() <= MAX_BODY, "administrative request too large");
         let mut child = Command::new("ssh")
             .args([
@@ -79,6 +81,7 @@ impl Ssh {
         let output = (|| -> Result<_> {
             let mut stdin = child.stdin.take().context("SSH stdin missing")?;
             transport::write_frame(&mut stdin, &bytes)?;
+            drop(bytes);
             drop(stdin);
             transport::read_frame(&mut child.stdout.take().context("SSH stdout missing")?)
         })();
@@ -116,6 +119,7 @@ impl Https {
             time: now(),
         };
         let packet = identity.request(&self.ticket, &req)?;
+        drop(req.command);
         let body = serde_json::to_vec(&packet)?;
         ensure!(
             body.len() <= MAX_BODY - 256,
@@ -167,7 +171,7 @@ impl Connection {
                 );
                 h.call(dir, frame.request)
             }
-            Self::Local(socket) => transport::local_request(socket, &frame),
+            Self::Local(socket) => transport::local_request(socket, frame),
         }
     }
 }

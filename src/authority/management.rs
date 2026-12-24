@@ -60,7 +60,6 @@ impl Admin {
             | Restore { .. }
             | Purge { .. }
             | Merge { .. }
-            | Import { .. }
             | Recovery { .. }
             | Reconcile { .. }
             | Authorize { .. }

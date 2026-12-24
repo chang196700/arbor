@@ -52,12 +52,14 @@ fn separate_primary_and_single_subkey() -> Result<()> {
     );
     let server = Authority::open(&dir.join("server"))?;
     let import = |bytes: Vec<u8>| {
-        server.admin(Admin::Import {
-            expected: root.clone(),
-            secret: Blob(bytes),
-            pass: "original".to_owned().into(),
-            auto: false,
-        })
+        server.admin(prepared_import(
+            &server,
+            &root,
+            &bytes,
+            "original",
+            false,
+            vec![],
+        )?)
     };
     assert!(import(full.clone()).is_err());
     assert!(import(selected.clone()).is_err());

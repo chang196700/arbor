@@ -28,7 +28,7 @@ impl Authority {
         &self,
         expected: &str,
         bundle: Blob,
-        pass: Option<Password>,
+        primary: Option<pgp::PrimaryUpload>,
         auto: bool,
         managed: Vec<ManagedImport>,
     ) -> Result<Value> {
@@ -40,15 +40,13 @@ impl Authority {
             bundle.0.len() <= MAX_BODY / 2 && managed.len() <= 128,
             "import too large"
         );
-        // Legacy Import and a concurrent first import may include a primary.
-        // Never use that to change an existing signer's protection or policy.
-        let (incoming, primary) = if let Some(pass) = pass {
-            let (public, protected) = pgp::import(&bundle.0, &pass)?;
-            (public, Some(protected))
-        } else {
-            (pgp::parse_cert(&bundle)?, None)
-        };
+        // The certificate is always public. Only the first import needs the
+        // independently protected primary packet and proof of possession.
+        let incoming = pgp::parse_cert(&bundle)?;
         ensure!(incoming.fingerprint().to_hex() == root, "wrong primary");
+        let primary = primary
+            .map(|upload| upload.verify(self.service(), &bundle, &incoming))
+            .transpose()?;
         let tx = self.db.unchecked_transaction()?;
         let exists: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM roots WHERE fp=?)",

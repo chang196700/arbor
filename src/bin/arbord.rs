@@ -20,7 +20,7 @@ struct Cli {
         default_value = ".arbor/server"
     )]
     home: PathBuf,
-    /// Private file with the primary passphrase. Prompts if omitted.
+    /// Private passphrase file. For import, the local source. For unlock, the Arbor signer.
     #[arg(long, global = true)]
     password_file: Option<PathBuf>,
     #[command(subcommand)]

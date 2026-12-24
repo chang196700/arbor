@@ -5,6 +5,7 @@ mod import;
 pub use import::local_subkey;
 mod keys;
 pub mod operations;
+mod passphrase;
 
 use crate::{authority::Admin, protocol::valid_id, util::*};
 use anyhow::{Context, Result, bail, ensure};
@@ -19,6 +20,18 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+fn protected_import_service(info: &Value) -> Result<&str> {
+    ensure!(
+        info["protected_import"] == true,
+        "upgrade arbord to 0.4.0 or later for password-free import"
+    );
+    ensure!(info["paused"] == false, "signer paused or incompatible");
+    info["service"]
+        .as_str()
+        .filter(|id| valid_id(id))
+        .context("invalid signer service ID")
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]

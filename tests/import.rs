@@ -49,7 +49,7 @@ fn merge(auth: &Authority, cert: &Cert, managed: Vec<ManagedImport>) -> Result<s
     auth.admin(Admin::Merge {
         expected: cert.fingerprint().to_hex(),
         bundle: pgp::public_bytes(&cert.clone().strip_secret_key_material())?,
-        pass: None,
+        primary: None,
         auto: true,
         managed,
     })
@@ -68,13 +68,9 @@ fn additive_import_preserves_local_edits_policy_grants_and_revocations() -> Resu
         .retain_userids(|uid| uid.userid().value() == b"Test <test@example.org>");
     let bundle = primary_bundle(&minimal.as_tsk().to_vec()?, &root)?;
     let init = |managed| {
-        a.admin(Admin::Merge {
-            expected: root.clone(),
-            bundle: Blob(bundle.clone()),
-            pass: Some("primary".to_string().into()),
-            auto: false,
-            managed,
-        })
+        a.admin(prepared_import(
+            &a, &root, &bundle, "primary", false, managed,
+        )?)
     };
     assert!(init(vec![backup(&cert, Usage::A, "escrow")?]).is_err());
     let path = home.join("keys").join(&root);
@@ -184,13 +180,14 @@ fn managed_subkeys_are_independent_and_survive_database_upgrade() -> Result<()> 
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
     let ids = managed.iter().map(|k| k.sub.clone()).collect::<Vec<_>>();
-    let result = a.admin(Admin::Merge {
-        expected: root.clone(),
-        bundle: Blob(primary_bundle(&cert.as_tsk().to_vec()?, &root)?),
-        pass: Some("primary".to_owned().into()),
-        auto: false,
+    let result = a.admin(prepared_import(
+        &a,
+        &root,
+        &primary_bundle(&cert.as_tsk().to_vec()?, &root)?,
+        "primary",
+        false,
         managed,
-    })?;
+    )?)?;
     assert_eq!(result["managed_added"], serde_json::json!(ids));
     let local = dir.path().join("d");
     let d = device(&a, &local, &root)?;
@@ -248,6 +245,8 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
     let backup = tmp.path().join("source.pgp");
     let pass = tmp.path().join("primary.pass");
     let escrow = tmp.path().join("escrow.pass");
+    let signer = tmp.path().join("signer.pass");
+    write_new(&signer, b"separate signer credential")?;
     write_new(&backup, &cert.as_tsk().to_vec()?)?;
     write_new(&pass, b"primary")?;
     write_new(&escrow, b"escrow separate")?;
@@ -261,6 +260,8 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
                     &fp,
                     "--file",
                     backup.to_str().unwrap(),
+                    "--signer-pass-file",
+                    signer.to_str().unwrap(),
                 ][..],
                 extra,
             ]
@@ -276,16 +277,27 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
         if let Admin::Merge {
             bundle,
             managed,
-            pass,
+            primary,
             ..
         } = &cmd
         {
             use arbor::openpgp::parse::Parse;
             let cert = Cert::from_bytes(&bundle.0)?;
             assert!(cert.keys().subkeys().secret().next().is_none());
-            assert_eq!(cert.primary_key().key().has_secret(), pass.is_some());
+            assert!(!cert.is_tsk());
             let rpc = serde_json::to_string(&cmd)?;
             assert!(!rpc.contains("escrow separate"));
+            assert!(!rpc.contains("separate signer credential"));
+            assert!(serde_json::to_value(&cmd)?.get("pass").is_none());
+            if let Some(upload) = primary {
+                use arbor::openpgp::Packet;
+                let Packet::SecretKey(packet) = Packet::from_bytes(&upload.packet.0)? else {
+                    panic!("not a primary")
+                };
+                assert!(pgp::unlock(packet.clone(), "primary").is_err());
+                assert!(pgp::unlock(packet.clone(), "escrow separate").is_err());
+                assert!(pgp::unlock(packet, "separate signer credential").is_ok());
+            }
             for key in managed {
                 let enc = pgp::parse_secret(&key.ciphertext)?;
                 assert!(pgp::unlock(enc.clone(), "primary").is_err());
@@ -327,5 +339,240 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
         "unchanged"
     );
     assert_eq!(fs::read(backup)?, cert.as_tsk().to_vec()?);
+    Ok(())
+}
+
+#[test]
+fn import_proofs_bind_ciphertext_certificate_and_signer_and_reject_legacy_passwords() -> Result<()>
+{
+    use arbor::openpgp::{Packet, parse::Parse};
+    use serde_json::{Value, json};
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("server");
+    let a = Authority::open(&home)?;
+    let b = Authority::open(&tmp.path().join("other"))?;
+    let cert = fixture(6)?;
+    let fp = cert.fingerprint().to_hex();
+    let backup = primary_bundle(&cert.as_tsk().to_vec()?, &fp)?;
+    let request = prepared_import(&a, &fp, &backup, "primary", false, vec![])?;
+    let wire = serde_json::to_value(&request)?;
+    assert!(wire.get("pass").is_none());
+    let mut legacy = wire.clone();
+    legacy["pass"] = json!("not accepted");
+    assert!(serde_json::from_value::<Admin>(legacy).is_err());
+    assert!(
+        serde_json::from_value::<Admin>(json!({
+            "command":"import","expected":fp,"secret":Blob(backup.clone()),
+            "auto":false,"pass":"not accepted"
+        }))
+        .is_err()
+    );
+    let decode = || serde_json::from_value::<Admin>(wire.clone());
+    assert!(b.admin(decode()?).is_err());
+    let mut altered = decode()?;
+    if let Admin::Merge {
+        primary: Some(upload),
+        ..
+    } = &mut altered
+    {
+        *upload.packet.0.last_mut().unwrap() ^= 1;
+    }
+    assert!(a.admin(altered).is_err());
+    let mut malformed = wire.clone();
+    malformed["primary"]["proof"] = json!(Blob(vec![1]));
+    assert!(a.admin(serde_json::from_value(malformed)?).is_err());
+    let mut changed = wire.clone();
+    let reduced = cert
+        .clone()
+        .strip_secret_key_material()
+        .retain_subkeys(|_| false);
+    changed["bundle"] = json!(pgp::public_bytes(&reduced)?);
+    assert!(a.admin(serde_json::from_value(changed)?).is_err());
+    let mut secret = wire.clone();
+    secret["bundle"] = json!(Blob(backup));
+    assert!(a.admin(serde_json::from_value(secret)?).is_err());
+    let mut missing = wire.clone();
+    missing["primary"] = Value::Null;
+    assert!(a.admin(serde_json::from_value(missing)?).is_err());
+    let Admin::Merge {
+        primary: Some(transfer),
+        bundle,
+        ..
+    } = &request
+    else {
+        unreachable!()
+    };
+    let Packet::SecretKey(sk) = Packet::from_bytes(&transfer.packet.0)? else {
+        unreachable!()
+    };
+    let clear = pgp::unlock(sk, "primary")?;
+    assert!(pgp::PrimaryUpload::new(a.service(), bundle, clear.clone(), &"wrong".into()).is_err());
+    let mut plain = wire;
+    plain["primary"]["packet"] = json!(Blob(Packet::SecretKey(clear).to_vec()?));
+    assert!(a.admin(serde_json::from_value(plain)?).is_err());
+    assert!(!home.join("keys").join(&fp).exists());
+    assert_eq!(a.admin(Admin::Info)?["roots"], json!([]));
+    assert_eq!(a.admin(request)?["status"], "imported");
+    Ok(())
+}
+
+#[test]
+fn manual_signer_never_persists_credentials_and_relocks() -> Result<()> {
+    use arbor::admin::operations::Operation;
+    use clap::Parser;
+    use std::path::Path;
+    #[derive(Parser)]
+    struct Args {
+        #[command(subcommand)]
+        operation: Operation,
+    }
+    fn assert_no_passwords(dir: &Path, secrets: &[&str]) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                assert_no_passwords(&entry.path(), secrets)?;
+            } else if entry.file_type()?.is_file() {
+                let data = fs::read(entry.path())?;
+                for secret in secrets {
+                    assert!(
+                        !data.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                        "credential persisted"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    let tmp = tempfile::tempdir()?;
+    let file = |name: &str| tmp.path().join(name);
+    let home = file("server");
+    let a = Authority::open(&home)?;
+    let original = "original primary and subkey phrase";
+    let new = "independent Arbor test credential";
+    let escrow = "only the test device knows this";
+    let secrets = [original, new, escrow];
+    let (cert, _) = CertBuilder::new()
+        .add_userid("Fixture <one@example.org>")
+        .add_signing_subkey()
+        .set_password(Some(original.into()))
+        .generate()?;
+    let fp = cert.fingerprint().to_hex();
+    let source = file("source");
+    let signer = file("signer");
+    let wrapping = file("wrap");
+    let backup = file("input");
+    write_new(&source, original.as_bytes())?;
+    write_new(&signer, new.as_bytes())?;
+    write_new(&wrapping, escrow.as_bytes())?;
+    write_new(&backup, &cert.as_tsk().to_vec()?)?;
+    let op = |signer: &Path, escrow: &Path, sub: &Path| -> Result<Operation> {
+        Ok(Args::try_parse_from([
+            "ops",
+            "import",
+            "--primary",
+            &fp,
+            "--file",
+            backup.to_str().unwrap(),
+            "--managed",
+            "s,a,e",
+            "--signer-pass-file",
+            signer.to_str().unwrap(),
+            "--source-pass-file",
+            sub.to_str().unwrap(),
+            "--escrow-pass-file",
+            escrow.to_str().unwrap(),
+        ])?
+        .operation)
+    };
+    let old = op(&signer, &wrapping, &source)?.execute(Some(&source), true, |cmd| {
+        assert!(matches!(cmd, Admin::Info));
+        Ok(serde_json::json!({"service":a.service(),"roots":[],"paused":false}))
+    });
+    assert!(old.unwrap_err().to_string().contains("upgrade arbord"));
+    for (dest, wrap, sub) in [
+        (&source, &wrapping, &source),
+        (&signer, &source, &source),
+        (&signer, &signer, &source),
+        (&signer, &wrapping, &signer),
+        (&signer, &wrapping, &wrapping),
+    ] {
+        assert!(
+            op(dest, wrap, sub)?
+                .execute(Some(&source), true, |cmd| {
+                    assert!(matches!(cmd, Admin::Info));
+                    a.admin(cmd)
+                })
+                .is_err()
+        );
+    }
+    assert!(!home.join("keys").join(&fp).exists());
+    let run = || {
+        op(&signer, &wrapping, &source)?.execute(Some(&source), true, |cmd| {
+            let bytes = serde_json::to_vec(&cmd)?;
+            for value in secrets {
+                assert!(!bytes.windows(value.len()).any(|w| w == value.as_bytes()));
+            }
+            if let Admin::Merge {
+                bundle,
+                primary,
+                managed,
+                ..
+            } = &cmd
+            {
+                assert!(!pgp::parse_cert(bundle)?.is_tsk());
+                if let Some(primary) = primary {
+                    use arbor::openpgp::{Packet, parse::Parse};
+                    let Packet::SecretKey(key) = Packet::from_bytes(&primary.packet.0)? else {
+                        unreachable!()
+                    };
+                    assert!(pgp::unlock(key.clone(), original).is_err());
+                    assert!(pgp::unlock(key.clone(), escrow).is_err());
+                    assert!(pgp::unlock(key, new).is_ok());
+                    assert_eq!(managed.len(), 1);
+                    let sub = pgp::parse_secret(&managed[0].ciphertext)?;
+                    assert!(pgp::unlock(sub.clone(), new).is_err());
+                    assert!(pgp::unlock(sub.clone(), original).is_err());
+                    assert!(pgp::unlock(sub, escrow).is_ok());
+                } else {
+                    assert!(managed.is_empty());
+                }
+            }
+            a.admin(serde_json::from_slice(&bytes)?)
+        })
+    };
+    assert_eq!(run()?["unlocked"], false);
+    let locked = |a: &Authority| -> Result<bool> {
+        let info = a.admin(Admin::Info)?;
+        assert_eq!(info["roots"][0]["auto"], false);
+        Ok(info["roots"][0]["unlocked"] == false)
+    };
+    let unlock = |pass: &str, seconds: u64| {
+        a.admin(Admin::Unlock {
+            root: fp.clone(),
+            pass: pass.to_owned().into(),
+            seconds,
+        })
+    };
+    assert!(unlock(original, 15).is_err());
+    assert!(unlock(escrow, 15).is_err());
+    assert!(unlock(new, 0).is_err());
+    assert!(locked(&a)?);
+    for path in [&source, &wrapping, &signer] {
+        fs::remove_file(path)?;
+    }
+    assert_eq!(run()?["status"], "unchanged");
+    unlock(new, 1)?;
+    assert!(!locked(&a)?);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(locked(&a)?);
+    unlock(new, 900)?;
+    a.admin(Admin::Lock { root: fp.clone() })?;
+    assert!(locked(&a)?);
+    unlock(new, 900)?;
+    assert_no_passwords(&home, &secrets)?;
+    drop(a);
+    let reopened = Authority::open(&home)?;
+    assert!(locked(&reopened)?);
+    assert_no_passwords(&home, &secrets)?;
     Ok(())
 }

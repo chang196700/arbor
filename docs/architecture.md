@@ -37,7 +37,7 @@ flowchart LR
 
 ## 管理通道
 
-[管理客户端](../src/admin/connection.rs)固定签发器标识。SSH 使用已知主机密钥，经 `arbord admin-stdio` 转发一次有长度限制的请求，远程命令中只传入受约束的签发目录。口令及密钥包通过标准输入发送。SSH 身份必须有本机管理权限。
+[管理客户端](../src/admin/connection.rs)固定签发器标识。SSH 使用已知主机密钥，经 `arbord admin-stdio` 转发一次有长度限制的请求，远程命令中只传入受约束的签发目录。导入只传受保护的密钥材料、持钥证明和公开证书。仅手动解锁指令通过此通道传递签发器口令。SSH 身份必须有本机管理权限。
 
 HTTPS 与设备共用网关。客户端与签发器使用 [RFC 9180 Auth 模式](https://www.rfc-editor.org/rfc/rfc9180.html#section-5.1.2)，通过 [hpke](../src/admin/channel.rs) 对管理请求和响应分别认证加密，套件为 X25519、HKDF-SHA256 与 ChaCha20-Poly1305。双方使用独立的长期凭据。上下文绑定方向、服务与授权编号。回复还绑定本次请求的随机数。网关接触授权编号、密文及流量信息。应保护长期凭据，尤其是签发端的 `admin.key`。
 
@@ -45,8 +45,8 @@ HTTPS 与设备共用网关。客户端与签发器使用 [RFC 9180 Auth 模式]
 
 ## 主密钥与设备身份
 
-1. `arbor admin create` 在本机生成仅有认证用途的主密钥，并先保存受保护的备份和撤销签名。已有主密钥可用 `arbor admin import` 导入。它与 `arbor prepare-primary` 在原持有端检查完整指纹，导出一把受口令保护的主私钥和完整公开证书，再重新解析输出，确认没有子私钥。`arbord import` 拒绝含子私钥的输入，验证主私钥口令和试签结果。主私钥用 Argon2 S2K、AES-256 和 OCB 重新保护后单独落盘。
-2. 首次导入后默认锁定。`unlock` 将该主密钥的签名器保留在内存，直到超时、主动锁定或进程退出。自动模式在启动时单独读取按指纹命名的系统凭据。签发器只对经授权的证书变更调用主密钥。
+1. `arbor admin create` 在本机生成仅有认证用途的主密钥，并先保存加密备份和撤销签名。`arbor admin import` 在本机用原 OpenPGP 口令解密主密钥，并使用独立的 Arbor 签发器口令、Argon2 S2K、AES-256 和 OCB 保护副本。两条路径都在本机回读加密副本并生成持钥证明。公开证书和主私钥密文分开发送。签发器单独保存加密主私钥包。`arbord import` 是签发主机上的本地命令，拒绝含子私钥的输入。持有原密钥的电脑应优先使用 `arbor admin import`。
+2. 主密钥默认手动解锁。`unlock` 通过所选管理通道向可信签发器提交 Arbor 专用口令。解密完成即释放口令，验证密钥和试签结果后仅保留内存中的签名器，直到超时、主动锁定或进程退出。自动模式需显式开启，启动时读取按指纹配置的外部凭据。两种模式均不把口令写入 Arbor 的数据库、密钥文件或审计记录。
 3. `arbor init` 在设备上生成独立的 v6 Ed25519 身份，保存可信渠道取得的服务标识、主指纹和端点。身份密钥只用来签署 Arbor 协议请求。业务 S、A、E 子密钥分别生成。
 4. 设备可凭一次性邀请完成登记，或发出待审批请求。管理员核对设备身份指纹，给出可签发的用途、E 名额和托管权限。每把托管 S、A、E 的领取授权单独记录。
 
@@ -94,6 +94,14 @@ OpenPGP 数据包遵循 [RFC 9580](https://www.rfc-editor.org/rfc/rfc9580.html#s
 | [托管子密钥](../src/authority/escrow.rs) | `escrow` | 每个指纹只能有一个生效的密文版本。所有者本地加密，上传、回读、解锁试验并确认后，新密文才生效。 |
 | [发布任务](../src/authority/targets.rs) | `targets`、`wkd_paths` | 每把主密钥的每个目标保存独立 UID 清单、目标版本、配置版本和回读结果。 |
 | 设备本地 | `identity.pgp`、`keys/`、`pending/`、`profile.json`、`state.json`、`certificate.pgp` | 设备口令保护私钥。可选的 [GnuPG 与 sq 同步](../src/client/sync.rs)分别回读，导入软件子私钥需要显式确认。 |
+
+### 主密钥导入验证
+
+0.4.0 起，管理客户端先检查 `info.protected_import`。`merge` 的 `bundle` 只接受公开证书。首次导入额外提供 `primary.packet` 和 `primary.proof`。协议没有口令字段，拒绝旧版含 `pass` 的导入消息。客户端不会降级到旧版接口。
+
+[持钥证明](../src/pgp/primary.rs)是一份 OpenPGP 二进制文档签名，哈希算法使用 SHA-512。签名内容由 `Arbor protected primary import v1`、一个零字节、签发器标识、公开证书和主私钥密文包组成。后三个字段各以前置的八字节大端长度标识。客户端用待上传密文回读出的主密钥签名并验签。服务端检查证书有效性、唯一主私钥包的保护参数、公钥一致性和签名。证明将这份密文与签发器和证书关联起来。服务端首次实际解密发生在解锁时，仍需信任执行导入的管理员正确保管口令。证明不进入公开证书或发布队列。
+
+[口令处理](../src/admin/passphrase.rs)在每次导入时独立运行。原口令只解锁当前密钥，不保留明文供后续子密钥使用。输入缓冲由 [Zeroizing](https://docs.rs/zeroize/latest/zeroize/struct.Zeroizing.html) 管理，加解密使用 [Sequoia Password](https://docs.rs/sequoia-openpgp/latest/sequoia_openpgp/crypto/struct.Password.html) 在内存中保护口令。为检查本次已输入的口令是否重复，客户端在本次操作内用随机密钥计算 HMAC-SHA-256 比较值，比较密钥和结果都在发出合并请求前释放。无法判断未输入的历史口令是否被复用。GnuPG 自身的代理缓存由本机 GnuPG 管理。
 
 ### 重复导入与密文托管
 

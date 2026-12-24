@@ -88,15 +88,9 @@ pub enum Admin {
     Merge {
         expected: String,
         bundle: Blob,
-        pass: Option<Password>,
+        primary: Option<pgp::PrimaryUpload>,
         auto: bool,
         managed: Vec<ManagedImport>,
-    },
-    Import {
-        expected: String,
-        secret: Blob,
-        pass: Password,
-        auto: bool,
     },
     Unlock {
         root: String,
@@ -282,7 +276,7 @@ impl Authority {
         {
             let fp = item?;
             let result = secret_file(&credentials.join(fingerprint(&fp)?))
-                .and_then(|pass| self.unlock_root(&fp, &pass, 0));
+                .and_then(|pass| self.unlock_root(&fp, pass, 0));
             if result.is_err() {
                 failed.push(fp);
             } else if !self.flush_revocations(&fp)?.is_empty() {
@@ -364,7 +358,7 @@ impl Authority {
         Ok(())
     }
 
-    fn unlock_root(&self, root: &str, pass: &str, seconds: u64) -> Result<()> {
+    fn unlock_root(&self, root: &str, pass: Password, seconds: u64) -> Result<()> {
         self.root_ready(root)?;
         ensure!(seconds <= 86400, "unlock interval too long");
         let (cert, _) = self.certificate(root)?;
@@ -373,7 +367,10 @@ impl Authority {
         let Packet::SecretKey(sk) = Packet::from_bytes(&raw)? else {
             bail!("invalid primary file")
         };
-        let signer = pgp::prove_primary(&cert, &pgp::unlock(sk, pass)?)?;
+        let clear = pgp::unlock(sk, &pass)?;
+        drop(pass);
+        let signer = pgp::prove_primary(&cert, &clear)?;
+        drop(clear);
         let until = (seconds != 0).then(|| Instant::now() + Duration::from_secs(seconds));
         self.keys.borrow_mut().insert(
             root.to_owned(),
@@ -414,28 +411,25 @@ impl Authority {
                         "lifetime":r.get::<_,u64>(4)?,"window":r.get::<_,u64>(5)?,"needs_review":r.get::<_,bool>(6)?,
                         "label":r.get::<_,String>(7)?,"deleted_at":r.get::<_,Option<u64>>(8)?}))
                 })?{roots.push(r?);}
-                Ok(json!({"service":self.service,"paused":self.paused()?,"roots":roots}))
+                Ok(
+                    json!({"service":self.service,"paused":self.paused()?,"roots":roots,
+                    "protected_import":true}),
+                )
             }
-            Admin::Import {
-                expected,
-                secret,
-                pass,
-                auto,
-            } => self.import_bundle(&expected, secret, Some(pass), auto, Vec::new()),
             Admin::Merge {
                 expected,
                 bundle,
-                pass,
+                primary,
                 auto,
                 managed,
-            } => self.import_bundle(&expected, bundle, pass, auto, managed),
+            } => self.import_bundle(&expected, bundle, primary, auto, managed),
             Admin::Unlock {
                 root,
                 pass,
                 seconds,
             } => {
                 ensure!(seconds > 0, "manual unlock requires a timeout");
-                self.unlock_root(&root, &pass, seconds)?;
+                self.unlock_root(&root, pass, seconds)?;
                 let pending = self.flush_revocations(&root)?;
                 Ok(json!({"unlocked":true,"pending_revocations":pending}))
             }

@@ -30,7 +30,7 @@ struct Cli {
         default_value = ".arbor/device"
     )]
     home: PathBuf,
-    /// Private passphrase file (primary passphrase for admin operations).
+    /// Private passphrase file. For admin import, the local source. For create/unlock, the Arbor signer.
     #[arg(long, global = true)]
     password_file: Option<PathBuf>,
     #[command(subcommand)]

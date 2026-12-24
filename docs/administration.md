@@ -53,6 +53,8 @@ HTTPS 管理员有该签发器内所有主密钥的日常管理权，包括删�
 
 ## 导入已有主密钥
 
+**请先将两端升级至 0.4.0 或以上。** 旧客户端会随首次导入发送原口令，不能靠单独升级服务端阻止旧客户端发送。新版客户端在读取公开证书后检查签发器能力，发现旧服务端会在从 GnuPG 导出私钥前停止。离线预览仍可用。
+
 先离线备份密钥和撤销凭据。`sec` 下的完整主指纹去掉空格后，v4 为 40 位十六进制，v6 为 64 位。首次导入需要可导出、具备认证能力、受口令保护的主私钥。卡内主私钥和离线占位符不能用于文件签发器。
 
 ```sh
@@ -83,17 +85,37 @@ arbor admin import --primary "$PRIMARY" --file /private/backup.pgp --managed e
 arbor admin show "$PRIMARY"
 ```
 
-**口令分别用于什么**
+**首次导入的口令提示**
 
-- GnuPG 可能先通过 pinentry 询问导出口令。客户端单独导出公开证书，再单独请求主私钥和每一把选中的子私钥，避免混合证书整套导出失败。任意一次请求异常都会中止本批导入。
-- 首次导入时，Arbor 会询问主密钥口令，签发器用其解密、试签并重新保护主密钥。**签发主机必须可信**。新主密钥导入后保持锁定。
-- 仅在有新增托管项时设置独立的托管口令。请勿复用主密钥、源子密钥或设备口令。源子密钥口令与主密钥不同或本次没有导出主密钥时，客户端可能另行询问源口令。托管口令和单独输入的源口令留在本机。非交互模式下 `--password-file`、`--source-pass-file`、`--escrow-pass-file` 分别指定仅本人可读的凭据文件。
+GnuPG 可能先通过 pinentry 询问本地导出口令。Arbor 会分开导出公开证书、主私钥和每把选中的软件子私钥。以下提示按操作顺序列出，未涉及的步骤会跳过。
+
+| 终端提示 | 输入内容 | 使用范围 |
+| --- | --- | --- |
+| `New Arbor signer passphrase` 和 `Repeat Arbor signer passphrase` | 为签发器副本新设的独立口令，输入两次 | 导入时仅本机使用。日后 `unlock` 使用这一口令。 |
+| `Original OpenPGP primary passphrase` | 现有 GPG 主私钥或备份的原口令 | 仅供本机解密源主私钥。 |
+| `New escrow passphrase` 和 `Repeat escrow passphrase` | 新增托管子密钥的独立口令，输入两次 | 持钥端加密，获授权的设备领取时自行输入。 |
+| `Source passphrase for <指纹>` | 对应软件子私钥当前的源口令 | 本机逐把解锁。即使与原主密钥口令相同，也可能需要重新输入。 |
+
+**首次导入结束后仍处于锁定状态。** 原密钥库和备份不变。客户端不会把上述口令写入管理配置或放入导入请求。请分别保管三类口令，签发器和托管口令均需独立于源口令。输入有误、重复使用本次已知口令或在任一导出步骤取消时，本批密钥不会提交。
+
+**手动解锁是默认模式。** 只在需要签发时执行以下命令。
+
+```sh
+arbor admin unlock "$PRIMARY" --seconds 900
+arbor admin info
+# 完成操作后可提前锁定
+arbor admin lock "$PRIMARY"
+```
+
+`Arbor signer passphrase (sent to signer for unlock)` 要求输入新设的签发器口令。此时输入的值通过选定管理通道发送到可信签发器，包括输错的值。请勿输入 GPG 原口令或托管口令。签发器解密后释放口令，签名器只保留在内存中，默认 900 秒、最长 86400 秒。手动锁定、超时或进程退出都会结束本次解锁。`--auto` 仅用于明确选择[外部凭据自动解锁](operations.md#主密钥与凭据)的部署。
+
+**凭据文件可选。** `import` 的 `--password-file` 是本机源主口令文件，`--signer-pass-file` 是新的签发器口令文件，`--escrow-pass-file` 是本机托管口令文件。标准子密钥优先读取 `--source-pass-file`，其次读取 `--password-file`，均未提供时逐把提示。`create` 和 `unlock` 的 `--password-file` 指签发器口令文件。不要把 `import` 用的源口令文件传给 `unlock`。所有凭据文件只能本人读取。默认交互流程无需创建任何口令文件。
 
 **预览成功，导出时报 `Inappropriate ioctl for device`**
 
 预览不会触发私钥解锁。实际导出时，终端版 pinentry 需要知道在哪个终端询问口令。从 0.3.1 起，Arbor 会通过 `GPG_TTY` 把当前前台终端传给本地 GnuPG 子进程。即使标准输入被重定向，也会检查标准错误和标准输出。找不到前台终端时沿用已有环境设置。Arbor 不会修改 shell 配置，也不会把上述口令文件传给 GnuPG。
 
-遇到这个错误时，在交互终端运行 `arbor --version`，旧客户端可用 `arbor update` 升级。暂时无法更新时，确认 `tty` 显示设备路径，按 [GnuPG 的说明](https://www.gnupg.org/documentation/manuals/gnupg/Invoking-GPG_002dAGENT.html) 执行 `export GPG_TTY="$(tty)"`，在同一终端重试原命令。若仍报错，检查本机 gpg-agent 的 pinentry 程序能否在该终端或图形会话中显示。
+遇到这个错误时，在交互终端运行 `arbor --version`，旧客户端先用 `arbor update` 升级。确认两端都已升级后，检查 `tty` 是否显示设备路径。可按 [GnuPG 的说明](https://www.gnupg.org/documentation/manuals/gnupg/Invoking-GPG_002dAGENT.html) 执行 `export GPG_TTY="$(tty)"`，在同一终端重试原命令。若仍报错，检查本机 gpg-agent 的 pinentry 程序能否在该终端或图形会话中显示。
 
 **重复导入会发生什么**
 
@@ -131,7 +153,7 @@ GnuPG v4 证书上的 `ky768_cv25519` 和 `ky1024_cv448` 使用 GnuPG v5 子密�
 arbor admin create --uid 'Example <me@example.org>' --key-version 6 --algorithm 25519
 ```
 
-客户端要求输入两次新口令，在本机生成仅用于认证的主密钥。默认 v4、`25519`、无到期日，可多次传入 `--uid`。可选 `p256`。v6 还支持 `mldsa65`、`mldsa87`、`slhdsa128s`、`slhdsa128f`、`slhdsa256s`，先确认收件人软件兼容。`--expires-in` 指定有效秒数。设备的 S、A、E 待注册后分别签发。
+客户端要求输入两次新的 Arbor 签发器口令，在本机生成仅用于认证的主密钥。创建请求也不携带口令，签发器默认锁定。默认 v4、`25519`、无到期日，可多次传入 `--uid`。可选 `p256`。v6 还支持 `mldsa65`、`mldsa87`、`slhdsa128s`、`slhdsa128f`、`slhdsa256s`，先确认收件人软件兼容。`--expires-in` 指定有效秒数。设备的 S、A、E 待注册后分别签发。
 
 客户端**先保存本机备份，再导入签发器**。默认路径为管理目录下的 `backups/<主指纹>/`，可用 `--backup-dir /private/archive` 指定父目录。输出中的 `primary` 是完整主指纹，`backup` 是实际目录。请将三个文件离线妥善保存。
 

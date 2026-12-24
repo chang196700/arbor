@@ -21,7 +21,7 @@ sudo /usr/local/bin/arbord update --restart
 
 ## 从本机管理远程签发器
 
-在已核对 SSH 主机密钥的电脑上安装 `arbor` 0.3.1 或更高版本。使用 0.3.0 或更高版本的签发器，并确保 SSH 账户能访问管理套接字。
+首次导入或创建主密钥前，先将签发器 `arbord` 和客户端 `arbor` 都升级至 **0.4.0 或更高版本**。核对 SSH 主机密钥，确保 SSH 账户能访问管理套接字。
 
 ```sh
 arbor admin init --ssh root@signer.example.org
@@ -33,7 +33,9 @@ arbor admin edit "$PRIMARY" --label work
 arbor admin show "$PRIMARY"
 ```
 
-`init` 保存连接与服务标识。标准部署无需指定远程目录。首次 `import` 默认只向可信签发器发送受保护的主私钥、验证口令和公开证书。重复导入会按主指纹合并，保留现有密文、设备授权、策略和锁定状态。也可以用 `arbor admin create --uid 'Example <me@example.org>'` 在本机新建主密钥，先保存备份与撤销凭据，再导入。
+`init` 保存连接与服务标识。标准部署无需指定远程目录。首次 `import` 在本机用新的 Arbor 签发器口令重新保护主私钥副本，发送公开证书、加密副本和持钥证明。**导入请求不携带口令**。GnuPG 密钥库不会被改写。重复导入会按主指纹合并，保留现有密文、设备授权、策略和锁定状态。也可以用 `arbor admin create --uid 'Example <me@example.org>'` 在本机新建主密钥，先保存备份与撤销凭据，再导入。
+
+默认手动解锁。需要签发时运行 `arbor admin unlock "$PRIMARY"`，输入 **Arbor 签发器口令**。该口令此时通过管理通道交给可信签发器，服务端不保存口令，默认 15 分钟后重新锁定。用 `arbor admin lock "$PRIMARY"` 可提前锁定。原 OpenPGP 口令和子密钥托管口令只在持钥端使用。
 
 [客户端管理指南](docs/administration.md)介绍独立 HTTPS 凭据、设备授权、证书编辑和删除恢复。管理端可以同时配置 SSH 与 HTTPS，单次选择用 `arbor admin --via https info`。
 
@@ -81,7 +83,7 @@ arbor admin unlock "$PRIMARY" --seconds 900
 arbor admin info
 ```
 
-首次导入时验证口令、主指纹和试签结果，成功后保持锁定。`unlock` 只解锁指定主密钥。默认签发期限 90 天，最后 14 天可自动续期，均受主密钥到期时间限制。通过第二次 `import` 添加其他主密钥，各自维护策略和证书版本。
+客户端在本机验证源口令和新副本。签发器核对主指纹、保护格式和持钥证明，成功后保持锁定。`unlock` 只解锁指定主密钥。默认签发期限 90 天，最后 14 天可自动续期，均受主密钥到期时间限制。通过第二次 `import` 添加其他主密钥，各自维护策略和证书版本。
 
 如需同时托管已有软件子私钥，先预览，再按用途或完整子指纹选择。同一命令可以重复执行。省略 `--managed` 时仅处理主密钥和公开证书。
 

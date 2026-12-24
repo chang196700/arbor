@@ -177,12 +177,14 @@ fn expiring_primary_caps_renewal_without_creating_pending_work() -> Result<()> {
         .set_password(Some("primary".into()))
         .generate()?;
     let root = primary.fingerprint().to_hex();
-    auth.admin(Admin::Import {
-        expected: root.clone(),
-        secret: Blob(primary.as_tsk().to_vec()?),
-        pass: "primary".to_owned().into(),
-        auto: false,
-    })?;
+    auth.admin(prepared_import(
+        &auth,
+        &root,
+        &primary.as_tsk().to_vec()?,
+        "primary",
+        false,
+        vec![],
+    )?)?;
     let client = device(&auth, &tmp.path().join("device"), &root)?;
     client.enroll(Some(invite(&auth, &root, None)?))?;
     unlock(&auth, &root)?;

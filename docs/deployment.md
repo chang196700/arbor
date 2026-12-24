@@ -98,7 +98,7 @@ arbor admin import --primary "$PRIMARY" --from-gpg
 arbor admin show "$PRIMARY"
 ```
 
-已有受保护的 OpenPGP 备份时，改用 `arbor admin import --primary "$PRIMARY" --file /private/backup.pgp`。默认在本机过滤子私钥。需要托管软件子密钥时，先用 `--managed --dry-run` 查看范围，再按[导入与合并](administration.md#导入已有主密钥)选择。按提示输入 GnuPG 导出口令及主私钥口令。签发主机在导入和解锁时可以接触主密钥明文。首次导入完成后主密钥保持锁定。重复导入只合并公开证书和新增的托管密文。
+已有受保护的 OpenPGP 备份时，改用 `arbor admin import --primary "$PRIMARY" --file /private/backup.pgp`。默认在本机过滤子私钥。需要托管软件子密钥时，先用 `--managed --dry-run` 查看范围，再按[导入与合并](administration.md#导入已有主密钥)选择。在本机设置独立的 Arbor 签发器口令，并按提示输入原 OpenPGP 口令。导入只上传主私钥加密副本、公开证书、持钥证明及所选子密钥的密文。主密钥默认锁定。手动执行 `arbor admin unlock "$PRIMARY"` 时，可信签发器会短暂接触输入的签发器口令，并在内存中使用主私钥。重复导入只合并公开证书和新增的托管密文。
 
 如需独立的 HTTPS 凭据，可继续执行 `arbor admin pair --name desktop --server https://signer.example.ts.net:10443`。既有 SSH 默认连接保留。详细的授权与撤销步骤见[客户端管理](administration.md)。`deploy/import-primary.sh` 调用 `arbor admin --ssh`，不再中转临时私钥文件。
 
@@ -131,6 +131,8 @@ arbor admin lock "$PRIMARY"
 确认签发结果为 `verified`。`$ARBOR_HOME/certificate.pgp` 可供验证。以后运行 `arbor tick` 刷新证书并检查续期。手动模式必须在签发或续期时解锁。托管领取、外部发布和自动解锁需要分别配置，见[运行与恢复](operations.md)。
 
 ## 日常更新
+
+**0.4.0 更新了管理端导入协议，SQLite 版本仍为 3。** 先更新服务端，再更新所有管理客户端，期间暂停导入和创建。旧客户端会在请求到达服务端前发送原口令。新版拒绝带口令的旧导入请求，也不会向旧服务端降级发送。现有身份、配对和权限保留。升级不会更换已导入主密钥的保护口令。重复导入只合并公开信息和缺失的子密钥密文。旧版已经成功导入的主密钥仍使用其原有签发器口令，升级无法撤回此前向签发主机披露的口令。
 
 0.3.0 的签发器首次启动将 SQLite 版本 1 或 2 升级至 3，使管理员能在设备注册前导入受保护的子私钥。升级保留服务标识、主密钥、设备、密文、授权和审计。请先做一致备份，再升级服务端和客户端。原有 SSH 与 HTTPS 配置可以继续使用。旧版签发器拒绝打开版本 3，回退时需同时恢复旧程序和相应数据，并核对备份后的所有变更。
 

@@ -299,20 +299,23 @@ fn validate_secret(data: &[u8], key: &Kyber) -> Result<()> {
 // ARBGPG01 | 16-byte salt | 12-byte nonce | 16-byte tag | ciphertext.
 const MAGIC: &[u8] = b"ARBGPG01";
 
-fn derive(salt: &[u8], pass: &str) -> Result<pgp::crypto::SessionKey> {
-    ensure!(!pass.is_empty(), "empty wrapping passphrase");
+fn derive(salt: &[u8], pass: &Password) -> Result<pgp::crypto::SessionKey> {
     S2K::Argon2 {
         salt: salt.try_into()?,
         t: 3,
         p: 1,
         m: 16,
     }
-    .derive_key_with_policy(&Password::from(pass), 32, &policy(), S2KContext::SKESK)
+    .derive_key_with_policy(pass, 32, &policy(), S2KContext::SKESK)
 }
 fn aad(root: &str, key: &Kyber) -> Vec<u8> {
     format!("Arbor GnuPG archive v1 {root} {} e", key.fp).into_bytes()
 }
 pub fn seal(root: &str, key: &Kyber, data: &[u8], pass: &str) -> Result<Blob> {
+    ensure!(!pass.is_empty(), "empty wrapping passphrase");
+    seal_with(root, key, data, &Password::from(pass))
+}
+pub(crate) fn seal_with(root: &str, key: &Kyber, data: &[u8], pass: &Password) -> Result<Blob> {
     validate_secret(data, key)?;
     let mut out = vec![0; 52];
     out[..8].copy_from_slice(MAGIC);
@@ -340,6 +343,15 @@ pub fn check_archive(key: &Kyber, blob: &Blob) -> Result<()> {
     Ok(())
 }
 pub fn open(root: &str, key: &Kyber, blob: &Blob, pass: &str) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(!pass.is_empty(), "empty wrapping passphrase");
+    open_with(root, key, blob, &Password::from(pass))
+}
+pub(crate) fn open_with(
+    root: &str,
+    key: &Kyber,
+    blob: &Blob,
+    pass: &Password,
+) -> Result<Zeroizing<Vec<u8>>> {
     check_archive(key, blob)?;
     let data = &blob.0;
     let secret = derive(&data[8..24], pass)?;

@@ -25,6 +25,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub mod challenge;
 pub mod compat;
 pub mod management;
+mod primary;
+pub use primary::PrimaryUpload;
 pub type PublicSub = Key<PublicParts, SubordinateRole>;
 pub type SecretSub = Key<SecretParts, SubordinateRole>;
 pub type Primary = Key<SecretParts, PrimaryRole>;
@@ -208,7 +210,7 @@ pub fn sub_packet(key: &PublicSub) -> Result<Blob> {
 fn single(blob: &Blob) -> Result<Packet> {
     ensure!(blob.0.len() <= 131072, "packet too large");
     ensure!(
-        matches!(blob.0.first(), Some(0xc2 | 0xc7 | 0xce)),
+        matches!(blob.0.first(), Some(0xc2 | 0xc5 | 0xc7 | 0xce)),
         "unexpected OpenPGP packet header"
     );
     let pkt = Packet::from_bytes(&blob.0)?;
@@ -230,6 +232,11 @@ pub fn parse_secret(blob: &Blob) -> Result<SecretSub> {
     let Packet::SecretSubkey(key) = single(blob)? else {
         bail!("expected an encrypted secret subkey")
     };
+    check_protection(&key)?;
+    Ok(key)
+}
+
+fn check_protection<R: KeyRole>(key: &Key<SecretParts, R>) -> Result<()> {
     if let SecretKeyMaterial::Encrypted(e) = key.secret() {
         ensure!(
             e.aead_algo() == Some(AEADAlgorithm::OCB)
@@ -245,28 +252,42 @@ pub fn parse_secret(blob: &Blob) -> Result<SecretSub> {
                 ),
             "unsupported private key protection"
         );
-        return Ok(key);
+        return Ok(());
     }
-    bail!("unprotected subkey")
+    bail!("unprotected secret key")
 }
 
 pub fn protect<R: KeyRole>(key: Key<SecretParts, R>, pass: &str) -> Result<Key<SecretParts, R>> {
     ensure!(!pass.is_empty(), "empty password");
+    protect_with(key, &Password::from(pass))
+}
+
+pub(crate) fn protect_with<R: KeyRole>(
+    key: Key<SecretParts, R>,
+    pass: &Password,
+) -> Result<Key<SecretParts, R>> {
     let (pk, s) = key.take_secret();
     let s = s.encrypt_with(
         &pk,
         S2K::argon2(3, 1, 16)?,
         SymmetricAlgorithm::AES256,
         Some(AEADAlgorithm::OCB),
-        &Password::from(pass),
+        pass,
     )?;
     Ok(pk.add_secret(s).0)
 }
 
 pub fn unlock<R: KeyRole>(key: Key<SecretParts, R>, pass: &str) -> Result<Key<SecretParts, R>> {
+    unlock_with(key, &Password::from(pass))
+}
+
+pub(crate) fn unlock_with<R: KeyRole>(
+    key: Key<SecretParts, R>,
+    pass: &Password,
+) -> Result<Key<SecretParts, R>> {
     let (pk, s) = key.take_secret();
     let s = s
-        .decrypt_with_policy(&pk, &Password::from(pass), &policy())
+        .decrypt_with_policy(&pk, pass, &policy())
         .context("private key unlock failed")?;
     Ok(pk.add_secret(s).0)
 }

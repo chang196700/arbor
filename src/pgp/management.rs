@@ -39,6 +39,17 @@ pub fn create(
     seconds: u64,
     pass: &str,
 ) -> Result<Created> {
+    ensure!(!pass.is_empty(), "empty password");
+    create_with(version, algorithm, ids, seconds, &Password::from(pass))
+}
+
+pub(crate) fn create_with(
+    version: u8,
+    algorithm: Algorithm,
+    ids: &[String],
+    seconds: u64,
+    pass: &Password,
+) -> Result<Created> {
     validate_ids(ids)?;
     ensure!(!ids.is_empty(), "provide at least one User ID");
     ensure!(seconds <= u32::MAX as u64, "invalid validity period");
@@ -97,7 +108,7 @@ pub fn create(
         public.primary_key().key().version() == version && public.keys().subkeys().next().is_none(),
         "unexpected generated key"
     );
-    let protected = Packet::SecretKey(protect(sk, pass)?);
+    let protected = Packet::SecretKey(protect_with(sk, pass)?);
     let secret = public
         .clone()
         .insert_packets(protected)?

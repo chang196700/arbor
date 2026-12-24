@@ -1,6 +1,9 @@
-//! Local export, key selection and encryption. Only the first import requires
-//! a primary secret. Neither software subkey passwords nor card PINs go on RPC.
-use super::keys::{gpg_output, read_backup};
+//! Local export, key selection and re-protection. No passphrase or original
+//! secret packet belongs in an import request.
+use super::{
+    keys::{gpg_output, read_backup},
+    passphrase::ImportChecks,
+};
 use crate::{
     authority::{Admin, ManagedImport},
     openpgp::{
@@ -37,7 +40,10 @@ pub struct Import {
     /// Select software subkeys by full fingerprint or s,a,e. Bare --managed selects all eligible keys.
     #[arg(long,num_args=0..=1,default_missing_value="all",value_delimiter=',',value_name="SUBKEY")]
     managed: Vec<String>,
-    /// Local source subkey password, if different from the primary's.
+    /// New independent Arbor unlock passphrase for the signer copy. Never sent during import.
+    #[arg(long, visible_alias = "arbor-pass-file")]
+    signer_pass_file: Option<PathBuf>,
+    /// Local source subkey password. Defaults to --password-file or a per-key prompt.
     #[arg(long, requires = "managed")]
     source_pass_file: Option<PathBuf>,
     /// Separate local wrapping password. Never sent to Arbor.
@@ -155,7 +161,7 @@ pub fn local_subkey(
     crate::client::subkey_bundle(&source, &fp, &sub)
 }
 
-fn primary_from_gpg(home: Option<&Path>, fp: &str, public: &Cert) -> Result<Cert> {
+fn primary_from_gpg(home: Option<&Path>, fp: &str) -> Result<pgp::Primary> {
     let only = gpg_cert(
         home,
         &[
@@ -176,13 +182,11 @@ fn primary_from_gpg(home: Option<&Path>, fp: &str, public: &Cert) -> Result<Cert
         only.keys().subkeys().secret().next().is_none(),
         "GnuPG exported unexpected secret subkeys"
     );
-    let key = only
-        .primary_key()
+    only.primary_key()
         .key()
         .clone()
         .parts_into_secret()
-        .context("missing primary private key")?;
-    Ok(public.clone().insert_packets(Packet::SecretKey(key))?.0)
+        .context("missing primary private key")
 }
 
 fn sub_from_gpg(home: Option<&Path>, fp: &str, sub: &str) -> Result<Cert> {
@@ -281,104 +285,97 @@ impl Import {
         Ok(Selection { keys, selected })
     }
 
+    fn prepare_primary(
+        &self,
+        source: &Cert,
+        service: &str,
+        bundle: &Blob,
+        checks: &mut ImportChecks,
+        password_file: Option<&Path>,
+    ) -> Result<pgp::PrimaryUpload> {
+        let primary = if self.from_gpg {
+            primary_from_gpg(self.gpg_home.as_deref(), &source.fingerprint().to_hex())?
+        } else {
+            source
+                .primary_key()
+                .key()
+                .clone()
+                .parts_into_secret()
+                .context("first import requires an exportable primary secret")?
+        };
+        ensure!(
+            matches!(primary.secret(), SecretKeyMaterial::Encrypted(_)),
+            "primary must be passphrase protected"
+        );
+        // Collect the destination credential before unlocking any secret.
+        let signer = checks.signer(self.signer_pass_file.as_deref())?;
+        let clear = pgp::unlock_with(primary, &checks.source(password_file, None)?)
+            .context("cannot unlock the original primary locally, check the source passphrase")?;
+        let protected = pgp::protect_with(clear, &signer)?;
+        pgp::PrimaryUpload::new(service, bundle, protected, &signer)
+    }
+
     fn prepare(
         &self,
         source: &Cert,
         public: &Cert,
         selected: Vec<(String, Usage)>,
-        pass: Option<&Password>,
+        checks: &mut ImportChecks,
         password_file: Option<&Path>,
     ) -> Result<Vec<ManagedImport>> {
-        let home = self.gpg_home.as_deref();
-        let root = public.fingerprint().to_hex();
-        let fp = root.as_str();
         let mut managed = Vec::new();
-        if !selected.is_empty() {
-            let escrow = password(
-                self.escrow_pass_file.as_deref(),
-                "New escrow passphrase (local only): ",
-            )?;
-            if self.escrow_pass_file.is_none() {
-                ensure!(
-                    escrow == password(None, "Repeat escrow passphrase: ")?,
-                    "escrow passphrases differ"
-                );
-            }
-            ensure!(pass != Some(&escrow), "use a separate escrow passphrase");
-            let mut origin = if let Some(path) = &self.source_pass_file {
-                Some(secret_file(path)?)
-            } else if pass.is_some() {
-                pass.cloned()
+        if selected.is_empty() {
+            return Ok(managed);
+        }
+        let fp = public.fingerprint().to_hex();
+        let escrow = checks.escrow(self.escrow_pass_file.as_deref())?;
+        let origin = self.source_pass_file.as_deref().or(password_file);
+        for (sub, usage) in selected {
+            let single;
+            let input = if self.from_gpg {
+                single = sub_from_gpg(self.gpg_home.as_deref(), &fp, &sub)?;
+                &single
             } else {
-                password_file.map(secret_file).transpose()?
+                source
             };
-            ensure!(
-                origin.as_ref() != Some(&escrow),
-                "use an escrow passphrase different from the source passphrase"
-            );
-            for (sub, usage) in selected {
-                let single;
-                let input = if self.from_gpg {
-                    single = sub_from_gpg(home, fp, &sub)?;
-                    &single
+            let ciphertext = if let Ok(key) = compat::find(public, &sub) {
+                let body = compat::secret(input, &key)?;
+                let blob = compat::seal_with(&fp, &key, &body, &escrow)?;
+                ensure!(
+                    compat::open_with(&fp, &key, &blob, &escrow)? == body,
+                    "failed GnuPG archive read-back"
+                );
+                blob
+            } else {
+                let key = input
+                    .keys()
+                    .subkeys()
+                    .secret()
+                    .find(|k| k.key().fingerprint().to_hex() == sub)
+                    .with_context(|| format!("missing software subkey {sub}"))?
+                    .key()
+                    .clone();
+                let clear = if matches!(key.secret(), SecretKeyMaterial::Encrypted(_)) {
+                    pgp::unlock_with(key, &checks.source(origin, Some(&sub))?)
+                        .with_context(|| format!("cannot unlock source subkey {sub} locally"))?
                 } else {
-                    source
+                    key
                 };
-                let ciphertext = if let Ok(key) = compat::find(public, &sub) {
-                    let body = compat::secret(input, &key)?;
-                    let blob = compat::seal(fp, &key, &body, &escrow)?;
-                    ensure!(
-                        compat::open(fp, &key, &blob, &escrow)? == body,
-                        "failed GnuPG archive read-back"
-                    );
-                    blob
-                } else {
-                    let key = input
-                        .keys()
-                        .subkeys()
-                        .secret()
-                        .find(|k| k.key().fingerprint().to_hex() == sub)
-                        .with_context(|| format!("missing software subkey {sub}"))?
-                        .key()
-                        .clone();
-                    let clear = if matches!(key.secret(), SecretKeyMaterial::Encrypted(_)) {
-                        let unlocked = origin.as_ref().map(|pass| pgp::unlock(key.clone(), pass));
-                        match unlocked {
-                            Some(Ok(clear)) => clear,
-                            Some(Err(err))
-                                if self.source_pass_file.is_some() || password_file.is_some() =>
-                            {
-                                return Err(err.context(format!(
-                                    "cannot unlock {sub}. Check --source-pass-file"
-                                )));
-                            }
-                            _ => {
-                                let secret =
-                                    password(None, &format!("Source passphrase for {sub}: "))?;
-                                ensure!(secret != escrow, "use a separate escrow passphrase");
-                                let clear = pgp::unlock(key, &secret)?;
-                                origin = Some(secret);
-                                clear
-                            }
-                        }
-                    } else {
-                        key
-                    };
-                    pgp::test_subkey(public, &clear, usage)?;
-                    let blob = pgp::secret_packet(clear, &escrow)?;
-                    pgp::test_subkey(
-                        public,
-                        &pgp::unlock(pgp::parse_secret(&blob)?, &escrow)?,
-                        usage,
-                    )?;
-                    blob
-                };
-                managed.push(ManagedImport {
-                    sub,
+                pgp::test_subkey(public, &clear, usage)?;
+                let protected = pgp::protect_with(clear, &escrow)?;
+                let blob = Blob(Packet::SecretSubkey(protected).to_vec()?);
+                pgp::test_subkey(
+                    public,
+                    &pgp::unlock_with(pgp::parse_secret(&blob)?, &escrow)?,
                     usage,
-                    ciphertext,
-                });
-            }
+                )?;
+                blob
+            };
+            managed.push(ManagedImport {
+                sub,
+                usage,
+                ciphertext,
+            });
         }
         Ok(managed)
     }
@@ -420,7 +417,7 @@ impl Import {
             );
         }
         let info = send(Admin::Info)?;
-        ensure!(info["paused"] == false, "signer paused or incompatible");
+        let service = super::protected_import_service(&info)?;
         let existing = info["roots"]
             .as_array()
             .context("invalid signer response")?
@@ -454,36 +451,24 @@ impl Import {
                 });
             }
         }
-        let (bundle, pass) = if existing.is_some() {
-            (pgp::public_bytes(&public)?, None)
-        } else {
-            let full = if self.from_gpg {
-                primary_from_gpg(home, &fp, &public)?
-            } else {
-                source.clone()
-            };
-            let primary = full
-                .primary_key()
-                .key()
-                .clone()
-                .parts_into_secret()
-                .context("first import requires an exportable primary secret")?;
-            ensure!(
-                matches!(primary.secret(), SecretKeyMaterial::Encrypted(_)),
-                "primary must be passphrase protected"
-            );
-            let pass = password(password_file, "Primary passphrase: ")?;
-            pgp::prove_primary(&public, &pgp::unlock(primary.clone(), &pass)?)?;
-            let cert = public.clone().insert_packets(Packet::SecretKey(primary))?.0;
-            let bundle = Blob(cert.as_tsk().to_vec()?);
-            (bundle, Some(pass))
-        };
+        let bundle = pgp::public_bytes(&public)?;
         ensure!(bundle.0.len() <= MAX_BODY / 2, "import too large");
-        let managed = self.prepare(&source, &public, selected, pass.as_ref(), password_file)?;
+        let (primary, managed) = {
+            let mut checks = ImportChecks::new()?;
+            let primary = if existing.is_none() {
+                pgp::live(&public)?;
+                Some(self.prepare_primary(&source, service, &bundle, &mut checks, password_file)?)
+            } else {
+                None
+            };
+            let managed = self.prepare(&source, &public, selected, &mut checks, password_file)?;
+            (primary, managed)
+        };
+        drop(source);
         let mut result = send(Admin::Merge {
             expected: fp,
             bundle,
-            pass,
+            primary,
             auto: self.auto,
             managed,
         })?;

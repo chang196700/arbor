@@ -1,6 +1,7 @@
 use crate::{
     authority::Admin,
-    pgp::{Algorithm, management},
+    openpgp::{Cert, parse::Parse},
+    pgp::{Algorithm, PrimaryUpload, management},
     util::*,
 };
 use anyhow::{Context, Result, ensure};
@@ -78,39 +79,51 @@ impl Create {
         self,
         home: &Path,
         password_file: Option<&Path>,
-        send: impl FnOnce(Admin) -> Result<Value>,
+        send: impl Fn(Admin) -> Result<Value>,
     ) -> Result<Value> {
-        let pass = password(password_file, "New primary passphrase: ")?;
-        if password_file.is_none() {
-            let again = password(None, "Repeat primary passphrase: ")?;
-            ensure!(pass == again, "passphrases differ");
-        }
-        let key = management::create(
+        let info = send(Admin::Info)?;
+        let service = super::protected_import_service(&info)?;
+        let signer = super::passphrase::ImportChecks::new()?.signer(password_file)?;
+        let management::Created {
+            fingerprint,
+            secret,
+            public,
+            revocation,
+        } = management::create_with(
             self.key_version,
             self.algorithm,
             &self.uid,
             self.expires_in,
-            &pass,
+            &signer,
         )?;
+        let bundle = Blob(public);
+        let protected = Cert::from_bytes(&secret)?
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()?;
+        let primary = PrimaryUpload::new(service, &bundle, protected, &signer)?;
+        drop(signer);
         let parent = self.backup_dir.unwrap_or_else(|| home.join("backups"));
-        let folder = parent.join(&key.fingerprint);
+        let folder = parent.join(&fingerprint);
         private_dir(&folder)?;
         // Complete the local backup before any network side effect. Never
         // roll it back on an ambiguous failure (the signer may have imported).
-        write_new(&folder.join("primary.pgp"), &key.secret)?;
-        write_new(&folder.join("revocation.sig"), &key.revocation)?;
-        write_new(&folder.join("public.pgp"), &key.public)?;
+        write_new(&folder.join("primary.pgp"), &secret)?;
+        write_new(&folder.join("revocation.sig"), &revocation)?;
+        write_new(&folder.join("public.pgp"), &bundle.0)?;
         let backup = fs::canonicalize(&folder)?;
-        let mut result = send(Admin::Import {
-            expected: key.fingerprint.clone(),
-            secret: Blob(key.secret),
-            pass,
+        let mut result = send(Admin::Merge {
+            expected: fingerprint.clone(),
+            bundle,
+            primary: Some(primary),
             auto: self.auto,
+            managed: Vec::new(),
         })
         .with_context(|| {
             format!(
                 "primary {} saved at {}. Check admin info before retrying import",
-                key.fingerprint,
+                fingerprint,
                 backup.display()
             )
         })?;

@@ -98,7 +98,7 @@ pub enum Operation {
     },
     /// Import or merge one OpenPGP certificate, optionally escrowing selected software subkeys.
     Import(super::import::Import),
-    /// Unlock one primary for up to 24 hours.
+    /// Prompt for the Arbor signer passphrase and unlock in memory (default 15 min).
     Unlock {
         primary: String,
         #[arg(long, default_value_t = 900)]
@@ -247,7 +247,6 @@ impl Operation {
         on_client: bool,
         send: impl Fn(Admin) -> Result<Value>,
     ) -> Result<Value> {
-        let pass = || password(password_file, "Primary passphrase: ");
         let fp = |s: String| fingerprint(&s);
         let cmd = match self {
             Self::Info => Admin::Info,
@@ -288,11 +287,20 @@ impl Operation {
                 return Ok(ticket);
             }
             Self::Import(options) => return options.run(password_file, on_client, send),
-            Self::Unlock { primary, seconds } => Admin::Unlock {
-                root: fp(primary)?,
-                pass: pass()?,
-                seconds,
-            },
+            Self::Unlock { primary, seconds } => {
+                ensure!(
+                    (1..=86400).contains(&seconds),
+                    "unlock requires 1 to 86400 seconds"
+                );
+                Admin::Unlock {
+                    root: fp(primary)?,
+                    pass: password(
+                        password_file,
+                        "Arbor signer passphrase (sent to signer for unlock): ",
+                    )?,
+                    seconds,
+                }
+            }
             Self::Lock { primary } => Admin::Lock { root: fp(primary)? },
             Self::Policy {
                 primary,

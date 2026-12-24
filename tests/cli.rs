@@ -149,7 +149,8 @@ fn run_https(direct: bool) -> Result<()> {
     let dir = temp.path();
     common::tls::certificates(dir)?;
     let (fp, bundle) = common::primary(4)?;
-    write_atomic(&dir.join("primary.pass"), b"primary", false)?;
+    write_atomic(&dir.join("primary.pass"), b"signer-only", false)?;
+    write_atomic(&dir.join("original.pass"), b"primary", false)?;
     write_atomic(&dir.join("device.pass"), b"device protection", false)?;
     write_atomic(&dir.join("input.pgp"), &bundle, false)?;
     let admin = |args: &[&str]| run(dir, true, args);
@@ -165,7 +166,27 @@ fn run_https(direct: bool) -> Result<()> {
     ])?;
     let _signer = start(dir, &["--home", "server", "run"])?;
     wait_for(|| dir.join("server/admin.sock").exists())?;
-    admin(&["import", "--primary", &fp, "--file", "primary.pgp"])?;
+    let first = Command::new(env!("CARGO_BIN_EXE_arbord"))
+        .current_dir(dir)
+        .args([
+            "--home",
+            "server",
+            "--password-file",
+            "original.pass",
+            "import",
+            "--primary",
+            &fp,
+            "--file",
+            "primary.pgp",
+            "--signer-pass-file",
+            "primary.pass",
+        ])
+        .output()?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     admin(&["policy", &fp, "--window", "119", "--lifetime", "120"])?;
     admin(&["unlock", &fp])?;
     let info = admin(&["info"])?;
@@ -263,6 +284,7 @@ fn administrator_ssh_and_https_work_without_a_device_profile() -> Result<()> {
     let dir = tmp.path();
     common::tls::certificates(dir)?;
     write_atomic(&dir.join("admin.pass"), b"test-primary", false)?;
+    write_new(&dir.join("reimport.pass"), b"test reimport signer")?;
     let _signer = start(dir, &["--home", "server", "run"])?;
     wait_for(|| dir.join("server/admin.sock").exists())?;
     let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
@@ -415,6 +437,8 @@ exec "$TEST_ARBOR_SERVER" --home server admin-stdio
         fp,
         "--file",
         backup.join("primary.pgp").to_str().unwrap(),
+        "--signer-pass-file",
+        "reimport.pass",
     ])?;
     // A second administrator receives a public ticket without ever using SSH.
     let pk = invoke("second", &["keygen"])?;
@@ -469,6 +493,7 @@ fn gpg_import_forwards_the_foreground_terminal() -> Result<()> {
     write_new(&dir.join("public.pgp"), &pgp::public_bytes(&public)?.0)?;
     write_new(&dir.join("secret.pgp"), &secret)?;
     write_new(&dir.join("primary.pass"), b"primary")?;
+    write_new(&dir.join("signer.pass"), b"separate signer")?;
     let _signer = start(dir, &["--home", "server", "run"])?;
     wait_for(|| dir.join("server/admin.sock").exists())?;
     fs::write(
@@ -499,7 +524,7 @@ esac
 export EXPECTED
 export PATH="$PWD"
 exec "$CLIENT" admin --socket "$PWD/server/admin.sock" --password-file primary.pass \
-  import --from-gpg --primary "$FP" >result.json
+  import --from-gpg --primary "$FP" --signer-pass-file signer.pass >result.json
 "#,
     )?;
     for mode in ["cancel", "redirected", "headless"] {
@@ -560,6 +585,7 @@ fn admin_imports_from_gpg_with_a_private_subkey() -> Result<()> {
     let dir = tmp.path();
     let pass = dir.join("primary.pass");
     write_new(&pass, b"test only temporary passphrase")?;
+    write_new(&dir.join("signer.pass"), b"arbor test signer")?;
     private_dir(&dir.join("gpg-home"))?;
     // Only inject the noninteractive pinentry options for this disposable keyring.
     let helper = dir.join("gpg");
@@ -614,7 +640,19 @@ exec gpg --batch --no-tty --pinentry-mode loopback --passphrase-file primary.pas
     let admin = |args: &[&str]| -> Result<Value> {
         let result = command(
             Path::new(env!("CARGO_BIN_EXE_arbor")),
-            &[&["admin", "--password-file", "primary.pass"][..], args].concat(),
+            &[
+                &[
+                    "admin",
+                    "--password-file",
+                    if args[0] == "unlock" {
+                        "signer.pass"
+                    } else {
+                        "primary.pass"
+                    },
+                ][..],
+                args,
+            ]
+            .concat(),
         )?;
         Ok(serde_json::from_slice(&result)?)
     };
@@ -625,6 +663,8 @@ exec gpg --batch --no-tty --pinentry-mode loopback --passphrase-file primary.pas
             "--from-gpg",
             "--primary",
             primary,
+            "--signer-pass-file",
+            "signer.pass",
             "--gpg-home",
             "gpg-home",
         ])

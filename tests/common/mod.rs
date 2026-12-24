@@ -24,14 +24,31 @@ pub fn primary(v: u8) -> Result<(String, Vec<u8>)> {
     Ok((cert.fingerprint().to_hex(), cert.as_tsk().to_vec()?))
 }
 
+// Normalize isolated test fixtures to the protected packet used on the wire.
+// The actual import CLI additionally changes the source passphrase.
+pub fn prepared_import(
+    auth: &Authority,
+    expected: &str,
+    bytes: &[u8],
+    pass: &str,
+    auto: bool,
+    managed: Vec<arbor::authority::ManagedImport>,
+) -> Result<Admin> {
+    let (cert, key) = arbor::pgp::import(bytes, pass)?;
+    let bundle = arbor::pgp::public_bytes(&cert)?;
+    let primary = arbor::pgp::PrimaryUpload::new(auth.service(), &bundle, key, &pass.into())?;
+    Ok(Admin::Merge {
+        expected: expected.into(),
+        bundle,
+        primary: Some(primary),
+        auto,
+        managed,
+    })
+}
+
 pub fn root(auth: &Authority, v: u8, auto: bool) -> Result<String> {
     let (fp, key) = primary(v)?;
-    auth.admin(Admin::Import {
-        expected: fp.clone(),
-        secret: Blob(key),
-        pass: "primary".to_owned().into(),
-        auto,
-    })?;
+    auth.admin(prepared_import(auth, &fp, &key, "primary", auto, vec![])?)?;
     Ok(fp)
 }
 pub fn unlock(auth: &Authority, fp: &str) -> Result<()> {
