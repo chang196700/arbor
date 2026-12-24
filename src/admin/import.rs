@@ -46,7 +46,7 @@ pub struct Import {
     /// Local source subkey password. Defaults to --password-file or a per-key prompt.
     #[arg(long, requires = "managed")]
     source_pass_file: Option<PathBuf>,
-    /// Separate local wrapping password. Never sent to Arbor.
+    /// Local escrow passphrase. May match the source passphrase. Never sent to the signer.
     #[arg(long, requires = "managed")]
     escrow_pass_file: Option<PathBuf>,
     /// List local candidates only. No secret export from GnuPG, password prompt or RPC.
@@ -320,7 +320,7 @@ impl Import {
         source: &Cert,
         public: &Cert,
         selected: Vec<(String, Usage)>,
-        checks: &mut ImportChecks,
+        checks: &ImportChecks,
         password_file: Option<&Path>,
     ) -> Result<Vec<ManagedImport>> {
         let mut managed = Vec::new();
@@ -461,7 +461,7 @@ impl Import {
             } else {
                 None
             };
-            let managed = self.prepare(&source, &public, selected, &mut checks, password_file)?;
+            let managed = self.prepare(&source, &public, selected, &checks, password_file)?;
             (primary, managed)
         };
         drop(source);

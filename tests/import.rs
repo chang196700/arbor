@@ -232,6 +232,15 @@ fn managed_subkeys_are_independent_and_survive_database_upgrade() -> Result<()> 
 
 #[test]
 fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() -> Result<()> {
+    check_file_import("escrow separate")
+}
+
+#[test]
+fn escrow_can_use_the_local_source_passphrase_on_first_and_additive_import() -> Result<()> {
+    check_file_import("primary")
+}
+
+fn check_file_import(wrapping: &str) -> Result<()> {
     use arbor::admin::operations::Operation;
     use clap::Parser;
     #[derive(Parser)]
@@ -249,7 +258,7 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
     write_new(&signer, b"separate signer credential")?;
     write_new(&backup, &cert.as_tsk().to_vec()?)?;
     write_new(&pass, b"primary")?;
-    write_new(&escrow, b"escrow separate")?;
+    write_new(&escrow, wrapping.as_bytes())?;
     let args = |extra: &[&str]| -> Result<Operation> {
         Ok(Args::try_parse_from(
             [
@@ -286,7 +295,7 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
             assert!(cert.keys().subkeys().secret().next().is_none());
             assert!(!cert.is_tsk());
             let rpc = serde_json::to_string(&cmd)?;
-            assert!(!rpc.contains("escrow separate"));
+            assert!(!rpc.contains(&format!(r#":"{wrapping}""#)));
             assert!(!rpc.contains("separate signer credential"));
             assert!(serde_json::to_value(&cmd)?.get("pass").is_none());
             if let Some(upload) = primary {
@@ -295,13 +304,17 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
                     panic!("not a primary")
                 };
                 assert!(pgp::unlock(packet.clone(), "primary").is_err());
-                assert!(pgp::unlock(packet.clone(), "escrow separate").is_err());
+                assert!(pgp::unlock(packet.clone(), wrapping).is_err());
                 assert!(pgp::unlock(packet, "separate signer credential").is_ok());
             }
             for key in managed {
                 let enc = pgp::parse_secret(&key.ciphertext)?;
-                assert!(pgp::unlock(enc.clone(), "primary").is_err());
-                assert!(pgp::unlock(enc, "escrow separate").is_ok());
+                assert!(pgp::unlock(enc.clone(), "separate signer credential").is_err());
+                if wrapping != "primary" {
+                    assert!(pgp::unlock(enc.clone(), "primary").is_err());
+                }
+                let clear = pgp::unlock(enc, wrapping)?;
+                assert_eq!(clear.fingerprint().to_hex(), key.sub);
             }
         }
         server.admin(cmd)
@@ -312,10 +325,12 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
             "--managed",
             "s",
             "--escrow-pass-file",
-            pass.to_str().unwrap()
+            signer.to_str().unwrap()
         ])?
         .execute(Some(&pass), true, send)
-        .is_err()
+        .unwrap_err()
+        .to_string()
+        .contains("different from the Arbor signer passphrase")
     );
     assert!(
         server.admin(Admin::Info)?["roots"]
@@ -329,8 +344,11 @@ fn offline_selection_and_file_import_keep_passwords_and_personal_keys_local() ->
         send,
     )?;
     assert_eq!(first["managed_added"].as_array().unwrap().len(), 2);
-    let second =
-        args(&["--managed", "--escrow-pass-file", wrap])?.execute(Some(&pass), true, send)?;
+    let second = args(&["--managed", "s,a,e", "--escrow-pass-file", wrap])?.execute(
+        Some(&pass),
+        true,
+        send,
+    )?;
     assert_eq!(second["managed_added"].as_array().unwrap().len(), 1);
     assert_eq!(second["managed_kept"].as_array().unwrap().len(), 2);
     assert_eq!(second["revision"], first["revision"]);
@@ -489,21 +507,20 @@ fn manual_signer_never_persists_credentials_and_relocks() -> Result<()> {
         Ok(serde_json::json!({"service":a.service(),"roots":[],"paused":false}))
     });
     assert!(old.unwrap_err().to_string().contains("upgrade arbord"));
-    for (dest, wrap, sub) in [
-        (&source, &wrapping, &source),
-        (&signer, &source, &source),
-        (&signer, &signer, &source),
-        (&signer, &wrapping, &signer),
-        (&signer, &wrapping, &wrapping),
+    for (dest, wrap, sub, expected) in [
+        (&source, &wrapping, &source, "original OpenPGP passphrase"),
+        (&signer, &signer, &source, "Arbor signer passphrase"),
+        (&signer, &wrapping, &signer, "original OpenPGP passphrase"),
+        // The subkey passphrase may match escrow, but must actually decrypt the key.
+        (&signer, &wrapping, &wrapping, "cannot unlock source subkey"),
     ] {
-        assert!(
-            op(dest, wrap, sub)?
-                .execute(Some(&source), true, |cmd| {
-                    assert!(matches!(cmd, Admin::Info));
-                    a.admin(cmd)
-                })
-                .is_err()
-        );
+        let error = op(dest, wrap, sub)?
+            .execute(Some(&source), true, |cmd| {
+                assert!(matches!(cmd, Admin::Info));
+                a.admin(cmd)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
     }
     assert!(!home.join("keys").join(&fp).exists());
     let run = || {

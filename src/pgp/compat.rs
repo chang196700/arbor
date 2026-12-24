@@ -2,7 +2,7 @@
 //! Sequoia treats their tag 7 and tag 14 packets as Unknown. Never pass
 //! Unknown(SecretSubkey) through a TSK filter, public export or database.
 //! Only GnuPG consumes these keys. Arbor verifies the v4 primary's signatures
-//! and archives one original GnuPG subkey under a separate local password.
+//! and archives one original GnuPG subkey under the local escrow passphrase.
 use super::*;
 use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use pgp::{

@@ -741,7 +741,8 @@ exec gpg --batch --no-tty --pinentry-mode loopback --passphrase-file primary.pas
     assert!(pgp::compat::open(&"0".repeat(40), &hybrids[0], &sealed, "separate").is_err());
     sealed.0[60] ^= 1;
     assert!(pgp::compat::open(&fp, &hybrids[0], &sealed, "separate").is_err());
-    write_new(&dir.join("escrow.pass"), b"test wrapping only")?;
+    // Reuse the local GnuPG passphrase for escrow, including for both hybrids.
+    write_new(&dir.join("escrow.pass"), &fs::read(&pass)?)?;
     write_new(&dir.join("device.pass"), b"test device only")?;
     write_new(&dir.join("one.pgp"), &exact)?;
     let one = admin(&[

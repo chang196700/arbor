@@ -101,17 +101,17 @@ OpenPGP 数据包遵循 [RFC 9580](https://www.rfc-editor.org/rfc/rfc9580.html#s
 
 [持钥证明](../src/pgp/primary.rs)是一份 OpenPGP 二进制文档签名，哈希算法使用 SHA-512。签名内容由 `Arbor protected primary import v1`、一个零字节、签发器标识、公开证书和主私钥密文包组成。后三个字段各以前置的八字节大端长度标识。客户端用待上传密文回读出的主密钥签名并验签。服务端检查证书有效性、唯一主私钥包的保护参数、公钥一致性和签名。证明将这份密文与签发器和证书关联起来。服务端首次实际解密发生在解锁时，仍需信任执行导入的管理员正确保管口令。证明不进入公开证书或发布队列。
 
-[口令处理](../src/admin/passphrase.rs)在每次导入时独立运行。原口令只解锁当前密钥，不保留明文供后续子密钥使用。输入缓冲由 [Zeroizing](https://docs.rs/zeroize/latest/zeroize/struct.Zeroizing.html) 管理，加解密使用 [Sequoia Password](https://docs.rs/sequoia-openpgp/latest/sequoia_openpgp/crypto/struct.Password.html) 在内存中保护口令。为检查本次已输入的口令是否重复，客户端在本次操作内用随机密钥计算 HMAC-SHA-256 比较值，比较密钥和结果都在发出合并请求前释放。无法判断未输入的历史口令是否被复用。GnuPG 自身的代理缓存由本机 GnuPG 管理。
+[口令处理](../src/admin/passphrase.rs)在每次导入时独立运行。原口令只解锁当前密钥，不保留明文供后续子密钥使用。输入缓冲由 [Zeroizing](https://docs.rs/zeroize/latest/zeroize/struct.Zeroizing.html) 管理，加解密使用 [Sequoia Password](https://docs.rs/sequoia-openpgp/latest/sequoia_openpgp/crypto/struct.Password.html) 在内存中保护口令。客户端用本次操作的随机密钥计算 HMAC-SHA-256 比较值。跨步骤只保留签发器口令的比较值，用于防止本地口令与它相同。源口令与托管口令可以相同，客户端不比较这两者。比较密钥和结果在发出合并请求前释放。无法判断未输入的历史口令是否被复用。GnuPG 自身的代理缓存由本机 GnuPG 管理。
 
 ### 重复导入与密文托管
 
-[客户端导入](../src/admin/import.rs)分开读取公开证书、仅含主私钥的备份和所选软件子私钥。GnuPG 使用[导出过滤器](https://www.gnupg.org/documentation/manuals/gnupg/GPG-Input-and-Output.html)和完整指纹选择器。`--with-secret` 标明的卡片、缺失项和占位符不进入批量导出。已知主密钥无需重新导出，已有密文无需重新解锁。标准 S、A 在本机试签并验签，E 进行加解密自测。客户端按独立托管口令重新保护单个私钥包并回读验证。
+[客户端导入](../src/admin/import.rs)分开读取公开证书、仅含主私钥的备份和所选软件子私钥。GnuPG 使用[导出过滤器](https://www.gnupg.org/documentation/manuals/gnupg/GPG-Input-and-Output.html)和完整指纹选择器。`--with-secret` 标明的卡片、缺失项和占位符不进入批量导出。已知主密钥无需重新导出，已有密文无需重新解锁。标准 S、A 在本机试签并验签，E 进行加解密自测。客户端按托管口令重新保护单个私钥包并回读验证。
 
 [服务端导入](../src/authority/import.rs)按主指纹合并公开组件并验证原证书和导入证书的绑定与撤销历史。公开证书变化、已有密钥的冻结和撤销、授权清理、新增托管项、审计和发布目标的版本更新处于同一个 SQLite 事务内。密文只补缺，更新口令由所有者走单独的上传确认流程。`subjects.owner` 可以为空，仅限托管项。导入不会隐式添加 `grants`。证书有实质变化才递增版本，旧申请需要按新证书重新校验。
 
 [GnuPG 兼容层](../src/pgp/compat.rs)识别两种 v5 Kyber 混合子密钥（算法号 8）。Sequoia 2.6 将这类包作为未知组件处理。公开路径拒绝未知私钥包。客户端仅从受支持的私钥包提取有长度约束的公开部分。针对 v4 主公钥重新验证绑定及撤销签名，按签名归属恢复公钥和签名顺序。原始 GnuPG 子私钥包体单独封装，使用 Argon2id（3 次、单通道、64 MiB）、随机盐和 AES-256-GCM，认证附加数据包含格式版本、主指纹、子指纹及用途。服务端只能核对公开绑定和密文格式，无法验证封装内部的私钥是否可用。客户端领取时认证解密，核对公开部分，再以设备口令加密。显式安装时通过匿名管道将公钥、主钥占位符和选中子私钥交给 GnuPG。原始 GnuPG 口令仍需保存。
 
-同一身份下可以并存多把 E。设备专用 E 保留在原设备，卡内 E 由智能卡执行解密。托管 S、A、E 使用用户掌握的独立口令，获授权设备用该口令解密领取的密文，再用本机口令保护副本。撤回授权只能阻止后续领取。
+同一身份下可以并存多把 E。设备专用 E 保留在原设备，卡内 E 由智能卡执行解密。托管 S、A、E 使用用户掌握的托管口令，获授权设备用该口令解密领取的密文，再用本机口令保护副本。撤回授权只能阻止后续领取。
 
 [发布进程](../src/publication/worker.rs)从签发器取得按目标筛选的公开证书，经 HKPS 提交或写入 WKD，随后从目标回读。迟到的回执不能覆盖新版本。目录不可用时签发结果仍然有效，网关重试未完成的发布。未设置目标时不向外部目录发送证书。
 
