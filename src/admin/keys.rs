@@ -10,7 +10,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 use zeroize::Zeroizing;
 
@@ -30,18 +30,12 @@ pub(super) fn read_backup(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub(super) fn gpg_output(home: Option<&Path>, args: &[&str]) -> Result<Zeroizing<Vec<u8>>> {
-    let mut gpg = Command::new("gpg");
+    let mut gpg = crate::gpg::command(home);
     gpg.args([
-        "--no-options",
-        "--batch",
-        "--no-tty",
         "--no-auto-key-retrieve",
         "--no-auto-key-locate",
         "--no-auto-check-trustdb",
     ]);
-    if let Some(home) = home {
-        gpg.arg("--homedir").arg(home);
-    }
     let mut child = gpg
         .args(args)
         .stdin(Stdio::null())

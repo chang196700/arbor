@@ -2,11 +2,11 @@
 
 [使用说明](../README.md) · [部署与恢复](operations.md)
 
-本次在 macOS arm64 上使用临时目录、合成密钥和上游公开测试材料。Release 模式下 46 项测试全部通过，其中 6 项需要显式启用。自动化 TLS 测试只连接本机临时服务。自动化测试不使用个人密钥库，也不向真实外部目录发送证书。以下结果针对已测构建，不能推断其他版本、卡片或整套生产环境也能工作。
+本次在 macOS arm64 上使用临时目录、合成密钥和上游公开测试材料。Release 模式下 47 项测试全部通过，其中 6 项需要显式启用。自动化 TLS 测试只连接本机临时服务。自动化测试不使用个人密钥库，也不向真实外部目录发送证书。以下结果针对已测构建，不能推断其他版本、卡片或整套生产环境也能工作。
 
 ## 手工复现
 
-基础测试不需要真实卡、外部网络服务、GnuPG 或 `sq`。第一次构建仍需要下载 Rust 依赖。开启 `vendored` 时需要用于构建 OpenSSL 的工具链。
+基础测试不需要真实卡、外部网络服务、GnuPG 或 `sq`。macOS 和 Linux 的终端测试使用系统的 `/usr/bin/script` 分配伪终端，Linux 上使用 util-linux 版本。第一次构建仍需要下载 Rust 依赖。开启 `vendored` 时需要用于构建 OpenSSL 的工具链。
 
 ```sh
 cargo fmt --all -- --check
@@ -26,6 +26,8 @@ cargo test --release --locked --all-targets -- --include-ignored --nocapture
 本次工作区在 `target/interop/prefix/bin` 和 `target/tools/bin` 中保留了隔离构建的 `gpg` 和 `sq`。可在仓库根目录用 `export PATH="$PWD/target/interop/prefix/bin:$PWD/target/tools/bin:$PATH"` 选择这两个样本。它们不随源码分发，执行 `cargo clean` 会清除。安装不同工具版本后，可单独运行 `cargo test --release --locked --test interop -- --ignored --nocapture`。`capability_matrix` 记录每个工具的回读结果，并检查 Arbor 对成功及失败的报告是否一致。测试通过不代表所有工具支持表中所有格式。
 
 ## 已测范围
+
+终端回归测试用替身检查 GnuPG 子进程的环境和管道，覆盖未设置 `GPG_TTY`、旧终端路径、标准输入重定向、无终端时保留显式设置，以及部分导出失败后重试。另在 macOS 上用隔离的 GnuPG 2.5.24 密钥库、keyboxd 和真实终端 pinentry 验证了受口令保护的 v4 主密钥与五把软件子密钥的整批导入，包含两把 GnuPG v5 混合加密子密钥。取消首次解锁后，临时签发器没有新增主密钥或托管密文。
 
 | 测试文件 | 通过的行为 |
 | --- | --- |

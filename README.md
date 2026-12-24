@@ -21,7 +21,7 @@ sudo /usr/local/bin/arbord update --restart
 
 ## 从本机管理远程签发器
 
-安装 0.3.0 或更高版本的客户端与服务端后，在已核对 SSH 主机密钥的电脑上执行以下命令。SSH 账户需要能访问签发器的管理套接字。
+在已核对 SSH 主机密钥的电脑上安装 `arbor` 0.3.1 或更高版本。使用 0.3.0 或更高版本的签发器，并确保 SSH 账户能访问管理套接字。
 
 ```sh
 arbor admin init --ssh root@signer.example.org

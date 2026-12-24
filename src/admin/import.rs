@@ -169,7 +169,7 @@ fn primary_from_gpg(home: Option<&Path>, fp: &str, public: &Cert) -> Result<Cert
         fp,
     )
     .context(
-        "cannot export the protected primary alone. Check the primary is available and exportable",
+        "cannot export the protected primary. Check GnuPG pinentry access to the current terminal and that the primary is exportable",
     )?;
     compat::no_opaque_secrets(&only)?;
     ensure!(
@@ -198,7 +198,9 @@ fn sub_from_gpg(home: Option<&Path>, fp: &str, sub: &str) -> Result<Cert> {
         ],
         fp,
     )
-    .with_context(|| format!("cannot export software subkey {sub} alone"))
+    .with_context(|| {
+        format!("cannot export software subkey {sub}. Check GnuPG pinentry and key availability")
+    })
 }
 
 struct Selection {

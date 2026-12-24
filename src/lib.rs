@@ -6,6 +6,7 @@ pub mod admin;
 pub mod authority;
 pub mod card;
 pub mod client;
+mod gpg;
 pub mod pgp;
 pub mod protocol;
 pub mod publication;

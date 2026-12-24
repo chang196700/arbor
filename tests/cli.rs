@@ -453,6 +453,103 @@ exec "$TEST_ARBOR_SERVER" --home server admin-stdio
     Ok(())
 }
 
+// Exercise the actual CLI and its GnuPG pipes under a fresh controlling
+// terminal. The stand-in never calls an agent or opens the user's keyring.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn gpg_import_forwards_the_foreground_terminal() -> Result<()> {
+    use arbor::openpgp::{Cert, parse::Parse};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::Builder::new()
+        .prefix("arb-tty")
+        .tempdir_in("/tmp")?;
+    let dir = tmp.path();
+    let (fp, secret) = common::primary(4)?;
+    let public = Cert::from_bytes(&secret)?.strip_secret_key_material();
+    write_new(&dir.join("public.pgp"), &pgp::public_bytes(&public)?.0)?;
+    write_new(&dir.join("secret.pgp"), &secret)?;
+    write_new(&dir.join("primary.pass"), b"primary")?;
+    let _signer = start(dir, &["--home", "server", "run"])?;
+    wait_for(|| dir.join("server/admin.sock").exists())?;
+    fs::write(
+        dir.join("gpg"),
+        r#"#!/bin/sh
+set -eu
+test ! -t 0
+test ! -t 1
+test "$GPG_TTY" = "$EXPECTED"
+case " $* " in
+  *" --export "*) /bin/cat public.pgp ;;
+  *" --export-secret-keys "*)
+    /bin/cat secret.pgp
+    if test "$MODE" = cancel; then : >cancelled; exit 1; fi ;;
+  *) exit 2 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(dir.join("gpg"), fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        dir.join("run.sh"),
+        r#"set -eu
+case "$MODE" in
+  cancel) EXPECTED=$(tty); unset GPG_TTY ;;
+  redirected) EXPECTED=$(tty); exec </dev/null ;;
+  headless) EXPECTED=$GPG_TTY ;;
+esac
+export EXPECTED
+export PATH="$PWD"
+exec "$CLIENT" admin --socket "$PWD/server/admin.sock" --password-file primary.pass \
+  import --from-gpg --primary "$FP" >result.json
+"#,
+    )?;
+    for mode in ["cancel", "redirected", "headless"] {
+        let mut cmd = if mode == "headless" {
+            let mut sh = Command::new("/bin/sh");
+            sh.arg("run.sh");
+            sh
+        } else {
+            let mut script = Command::new("/usr/bin/script");
+            #[cfg(target_os = "macos")]
+            script.args(["-q", "/dev/null", "/bin/sh", "run.sh"]);
+            #[cfg(target_os = "linux")]
+            script.args(["-qec", "/bin/sh run.sh", "/dev/null"]);
+            script
+        };
+        let out = cmd
+            .current_dir(dir)
+            .env("SHELL", "/bin/sh")
+            .env("CLIENT", env!("CARGO_BIN_EXE_arbor"))
+            .env("ARBOR_ADMIN_HOME", dir.join("admin"))
+            .env("GNUPGHOME", dir.join("unused"))
+            .env("GPG_TTY", "/dev/tty-stale")
+            .env("FP", &fp)
+            .env("MODE", mode)
+            .output()?;
+        if mode == "cancel" {
+            assert!(dir.join("cancelled").exists());
+            assert!(fs::read(dir.join("result.json"))?.is_empty());
+            continue;
+        }
+        ensure!(
+            out.status.success(),
+            "{mode}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: Value = serde_json::from_slice(&fs::read(dir.join("result.json"))?)?;
+        // A failed export must not have created the primary.
+        assert_eq!(
+            result["status"],
+            if mode == "redirected" {
+                "imported"
+            } else {
+                "unchanged"
+            }
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires gpg and an isolated GnuPG agent"]
 fn admin_imports_from_gpg_with_a_private_subkey() -> Result<()> {

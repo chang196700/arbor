@@ -89,6 +89,12 @@ arbor admin show "$PRIMARY"
 - 首次导入时，Arbor 会询问主密钥口令，签发器用其解密、试签并重新保护主密钥。**签发主机必须可信**。新主密钥导入后保持锁定。
 - 仅在有新增托管项时设置独立的托管口令。请勿复用主密钥、源子密钥或设备口令。源子密钥口令与主密钥不同或本次没有导出主密钥时，客户端可能另行询问源口令。托管口令和单独输入的源口令留在本机。非交互模式下 `--password-file`、`--source-pass-file`、`--escrow-pass-file` 分别指定仅本人可读的凭据文件。
 
+**预览成功，导出时报 `Inappropriate ioctl for device`**
+
+预览不会触发私钥解锁。实际导出时，终端版 pinentry 需要知道在哪个终端询问口令。从 0.3.1 起，Arbor 会通过 `GPG_TTY` 把当前前台终端传给本地 GnuPG 子进程。即使标准输入被重定向，也会检查标准错误和标准输出。找不到前台终端时沿用已有环境设置。Arbor 不会修改 shell 配置，也不会把上述口令文件传给 GnuPG。
+
+遇到这个错误时，在交互终端运行 `arbor --version`，旧客户端可用 `arbor update` 升级。暂时无法更新时，确认 `tty` 显示设备路径，按 [GnuPG 的说明](https://www.gnupg.org/documentation/manuals/gnupg/Invoking-GPG_002dAGENT.html) 执行 `export GPG_TTY="$(tty)"`，在同一终端重试原命令。若仍报错，检查本机 gpg-agent 的 pinentry 程序能否在该终端或图形会话中显示。
+
 **重复导入会发生什么**
 
 同一主指纹在服务端已有记录时，客户端无需再次导出主私钥，可以使用纯公钥文件、部分子密钥备份或 GnuPG。每次处理一张证书。客户端读取单个输入上限为 16 MiB，发送的证书包最多 4 MiB。服务端合并 UID、子密钥、签名和撤销，保留原有主私钥、解锁配置、标签、策略及有效的设备授权。旧备份不能撤回已经合并的撤销。停用的身份需要先 `restore`。

@@ -129,12 +129,7 @@ impl Tool {
         ensure!(home.is_absolute(), "tool homedir must be absolute");
         private_dir(home)?;
         let mut cmd = match self {
-            Self::Gpg => {
-                let mut c = Command::new("gpg");
-                c.args(["--no-options", "--batch", "--no-tty", "--homedir"])
-                    .arg(home);
-                c
-            }
+            Self::Gpg => crate::gpg::command(Some(home)),
             Self::Sq => {
                 let mut c = Command::new("sq");
                 c.arg("--home").arg(home).arg("--batch");
@@ -319,9 +314,7 @@ impl<T: Remote> Client<T> {
 // GnuPG's original hybrid packet can contain an unwrapped component. Pipe it
 // directly to the local process. Never put it in a temporary file.
 fn import_gpg_archive(home: &Path, bundle: &[u8], sub: &str) -> Result<()> {
-    let mut child = Command::new("gpg")
-        .args(["--no-options", "--batch", "--no-tty", "--homedir"])
-        .arg(home)
+    let mut child = crate::gpg::command(Some(home))
         .arg("--import")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
